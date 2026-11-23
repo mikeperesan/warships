@@ -1,0 +1,17 @@
+# Deployed setup, layered on top of compose.yml:
+#   docker compose -f compose.yml -f compose.prod.yml up -d --build
+# Needs DOMAIN and POSTGRES_PASSWORD in .env (see README.md).
+
+services:
+  nginx:
+    # Replace the local 8080 mapping with the standard HTTP and HTTPS ports.
+    ports: !override
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    volumes:
+      # Same container path as in compose.yml, so this replaces the local config.
+      - ./nginx/prod.conf.template:/etc/nginx/templates/default.conf.template:ro
+      # Certificates from certbot, read-only. They stay on the server.
+      - /etc/letsencrypt:/etc/letsencrypt:ro

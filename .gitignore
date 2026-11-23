@@ -1,0 +1,12 @@
+# .NET build output
+bin/
+obj/
+
+# Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Deployed server settings. Never commit these.
+.env

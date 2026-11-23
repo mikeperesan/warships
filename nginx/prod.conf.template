@@ -1,0 +1,27 @@
+# Deployed setup: HTTPS with a Let's Encrypt certificate.
+# The nginx image fills in DOMAIN from .env when the container starts.
+
+# For WebSockets: send "Connection: upgrade" only when the browser asked to upgrade.
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# Send every plain-HTTP request to the same path on HTTPS.
+server {
+    listen 80;
+    server_name _;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name ${DOMAIN};
+
+    # Certbot keeps these on the server. They are never in the repo.
+    ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    include /etc/nginx/snippets/app-routes.conf;
+}

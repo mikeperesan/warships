@@ -1,0 +1,46 @@
+# Local setup. `docker compose up` serves the app at http://localhost:8080.
+# For the deployed server, see "Deployment" in README.md.
+
+services:
+  nginx:
+    image: nginx:1.28-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      # On startup the nginx image turns templates/*.template into conf.d/*.conf.
+      - ./nginx/local.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./nginx/app-routes.conf:/etc/nginx/snippets/app-routes.conf:ro
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  app:
+    build: ./src/Warships.App
+    environment:
+      # Trust X-Forwarded-For/-Proto from nginx, so the app knows when a request
+      # came in over HTTPS. Safe because only nginx can reach the app.
+      ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+      ConnectionStrings__Default: "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local}"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:17
+    # No "ports:" on purpose: only the other containers can reach the database.
+    environment:
+      POSTGRES_DB: warships
+      POSTGRES_USER: warships
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-warships-local}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warships -d warships"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  db-data:

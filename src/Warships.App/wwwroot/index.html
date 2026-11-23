@@ -7,11 +7,44 @@
     <link rel="stylesheet" href="/css/site.css">
 </head>
 <body>
-    <main>
+    <main id="home">
         <h1>Warships</h1>
-        <p>Command three ships in a real-world ocean. Your fleet sails until its last ship sinks.</p>
+        <p>Command three ships in a real-world sea. Your fleet sails until its last ship sinks.</p>
         <p id="account" class="status"></p>
+
+        <section id="lobby" hidden>
+            <h2>Choose a sea</h2>
+            <p class="status">Your fleet stays in this sea until all three ships sink.</p>
+            <div id="sea-list" class="sea-list"></div>
+
+            <h2>How to play</h2>
+            <ul class="help">
+                <li>Tap one of your ships (yellow) to select it, then tap the water to sail there.</li>
+                <li>To shoot, turn on Fire mode and tap a target. On a computer you can also right-click, or press F.</li>
+                <li>Shells take 1.5 seconds to land, so aim ahead of moving ships.</li>
+                <li>Everything inside the red circle when a shell lands takes a hit. Two hits sink a ship.</li>
+                <li>Keys: 1, 2, 3 select a ship. Z switches between close-up and the whole sea.</li>
+            </ul>
+        </section>
     </main>
-    <script src="/js/home.js"></script>
+
+    <div id="game" hidden>
+        <canvas id="map"></canvas>
+        <div class="hud hud-top">
+            <strong id="sea-name"></strong>
+            <span id="sea-players" class="status"></span>
+            <button id="fire-button" type="button">Fire mode: off</button>
+            <button id="zoom-button" type="button">Whole sea</button>
+            <div id="feed" class="feed"></div>
+        </div>
+        <div id="fleet" class="hud hud-bottom"></div>
+        <div id="results" class="results" hidden>
+            <h2>Your fleet was sunk</h2>
+            <dl id="stats"></dl>
+            <button id="play-again" type="button">Choose a sea</button>
+        </div>
+    </div>
+
+    <script type="module" src="/js/home.js"></script>
 </body>
 </html>

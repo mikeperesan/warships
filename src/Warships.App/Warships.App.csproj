@@ -7,6 +7,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Map data, loaded into PostGIS at startup (made by tools/geodata/prepare.sql). -->
+    <None Update="GeoData\*.geojson" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
     <PackageReference Include="Npgsql.DependencyInjection" Version="10.0.4" />
   </ItemGroup>

@@ -36,7 +36,10 @@ public class JwtIssuer
     public string CreateToken(int userId, string username)
     {
         var now = DateTime.UtcNow;
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        // No "nbf" (not-before) claim: if this server's clock is a few seconds ahead of the
+        // app's, the app would reject brand-new tokens. "exp" is what limits a token's life.
+        var handler = new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false };
+        return handler.CreateToken(new SecurityTokenDescriptor
         {
             Issuer = _issuer,
             Audience = _audience,
@@ -46,7 +49,6 @@ public class JwtIssuer
                 ["name"] = username,
             },
             IssuedAt = now,
-            NotBefore = now,
             Expires = now + Lifetime,
             SigningCredentials = _credentials,
         });

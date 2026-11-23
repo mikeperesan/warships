@@ -1,8 +1,9 @@
 # Local setup. `docker compose up` serves the app at http://localhost:8080.
 # For the deployed server, see "Deployment" in README.md.
 
-# Used by every service that talks to Postgres.
-x-db-connection: &db-connection "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local}"
+# Used by every service that talks to Postgres. Each connection costs the database memory,
+# so each service keeps at most 20. (GSS is Kerberos, which we don't use.)
+x-db-connection: &db-connection "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local};Maximum Pool Size=20;Gss Encryption Mode=Disable"
 
 services:
   nginx:
@@ -52,8 +53,9 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  # Postgres 17 with PostGIS (see db/Dockerfile).
   db:
-    image: postgres:17
+    build: ./db
     # No "ports:" on purpose: only the other containers can reach the database.
     environment:
       POSTGRES_DB: warships

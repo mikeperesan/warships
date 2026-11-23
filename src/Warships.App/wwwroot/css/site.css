@@ -11,6 +11,31 @@ main {
     padding: 0 1rem;
 }
 
+a {
+    color: #7cc4ef;
+}
+
 .status {
     color: #9fbcd0;
+}
+
+.error {
+    color: #ff9b8f;
+}
+
+form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    max-width: 20rem;
+}
+
+input,
+button {
+    font: inherit;
+    padding: 0.4rem 0.6rem;
+}
+
+label {
+    margin-top: 0.5rem;
 }

@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>@ViewData["Title"] - Warships</title>
+    @* The stylesheet comes from the app (nginx sends /css/ there). *@
+    <link rel="stylesheet" href="/css/site.css">
+</head>
+<body>
+    <main>
+        <p><a href="/">Warships</a></p>
+        @RenderBody()
+    </main>
+</body>
+</html>

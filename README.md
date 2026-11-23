@@ -20,10 +20,19 @@ http://localhost:8080/health reports whether the app can reach the database.
 
 | Path | What it is |
 | --- | --- |
-| `compose.yml` | Local setup: nginx, the app, and Postgres |
+| `compose.yml` | Local setup: nginx, the auth server, the app, and Postgres |
 | `compose.prod.yml` | Deployment overrides: ports 80/443 and the TLS certificate |
 | `nginx/` | nginx configs. `app-routes.conf` holds the routes both setups share |
-| `src/Warships.App/` | The ASP.NET Core app (.NET 10). Static files are in `wwwroot/` |
+| `src/Warships.Auth/` | The auth server (ASP.NET Core Razor Pages): `/register`, `/login`, `/logout` |
+| `src/Warships.App/` | The app (ASP.NET Core). Static files are in `wwwroot/` |
+
+## How accounts work
+
+- nginx sends `/register`, `/login` and `/logout` to the auth server. Every other request goes to the app, so the app never sees a password.
+- On first start, the auth server creates an RSA key pair. The private key stays on the `jwt-private` volume, which only the auth server mounts. The public key goes on the `jwt-public` volume, which the app mounts read-only. Both volumes survive restarts.
+- Logging in sets an `auth_token` cookie holding a JWT signed with RS256 that expires after 24 hours. The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` when served over HTTPS.
+- The app checks each JWT with the public key alone. It doesn't call the auth server or look anything up in the database. It accepts only RS256 tokens, with a valid signature, before their `exp` time.
+- Logging out deletes the cookie. All three account forms use XSRF tokens.
 
 ## Deployment
 

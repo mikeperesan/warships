@@ -1,6 +1,9 @@
 # Local setup. `docker compose up` serves the app at http://localhost:8080.
 # For the deployed server, see "Deployment" in README.md.
 
+# Used by every service that talks to Postgres.
+x-db-connection: &db-connection "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local}"
+
 services:
   nginx:
     image: nginx:1.28-alpine
@@ -12,18 +15,41 @@ services:
       - ./nginx/app-routes.conf:/etc/nginx/snippets/app-routes.conf:ro
     depends_on:
       - app
+      - auth
     restart: unless-stopped
 
+  # Handles /register, /login and /logout, and signs JWTs.
+  auth:
+    build: ./src/Warships.Auth
+    environment:
+      ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+      ConnectionStrings__Default: *db-connection
+    volumes:
+      # The JWT private key. Only this container mounts it.
+      - jwt-private:/keys/private
+      # The matching public key, written here for the app.
+      - jwt-public:/keys/public
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Everything else: the home page and (later) the game.
   app:
     build: ./src/Warships.App
     environment:
       # Trust X-Forwarded-For/-Proto from nginx, so the app knows when a request
       # came in over HTTPS. Safe because only nginx can reach the app.
       ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
-      ConnectionStrings__Default: "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local}"
+      ConnectionStrings__Default: *db-connection
+    volumes:
+      # Read-only: the app can check JWTs but never sees the private key.
+      - jwt-public:/keys/public:ro
     depends_on:
       db:
         condition: service_healthy
+      auth:
+        condition: service_started
     restart: unless-stopped
 
   db:
@@ -42,5 +68,9 @@ services:
       retries: 10
     restart: unless-stopped
 
+# Named volumes survive `docker compose down` and restarts, so accounts, keys and
+# logins persist. `docker compose down -v` deletes them.
 volumes:
   db-data:
+  jwt-private:
+  jwt-public:

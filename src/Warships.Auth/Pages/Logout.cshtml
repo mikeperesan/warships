@@ -1,0 +1,13 @@
+@page
+@model LogoutModel
+@{
+    ViewData["Title"] = "Log out";
+}
+
+<h1>Log out?</h1>
+
+@* Logging out is a POST with an XSRF token, so another site can't log you out. *@
+<form method="post">
+    <button type="submit">Log out</button>
+    <a href="/">Cancel</a>
+</form>

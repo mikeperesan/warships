@@ -1,0 +1,29 @@
+@page
+@model LoginModel
+@{
+    ViewData["Title"] = "Log in";
+}
+
+<h1>Log in</h1>
+
+@if (Model.JustRegistered)
+{
+    <p class="status">Account created. Log in to play.</p>
+}
+@if (Model.Error is not null)
+{
+    <p class="error">@Model.Error</p>
+}
+
+@* The form tag helper adds a hidden XSRF token field. *@
+<form method="post">
+    <label asp-for="Username">Username</label>
+    <input asp-for="Username" autocomplete="username" required>
+
+    <label asp-for="Password">Password</label>
+    <input asp-for="Password" type="password" autocomplete="current-password" required>
+
+    <button type="submit">Log in</button>
+</form>
+
+<p>No account yet? <a href="/register">Register</a></p>

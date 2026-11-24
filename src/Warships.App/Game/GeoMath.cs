@@ -6,6 +6,19 @@ public readonly record struct GeoPoint(double Lon, double Lat);
 public static class GeoMath
 {
     private const double EarthRadiusMeters = 6_371_000;
+    private const double MetersPerDegree = 111_320;
+
+    // The point `meters` away in compass direction `heading` (0 = north, 90 = east).
+    // Treats the Earth as flat, which is accurate for one tick's worth of sailing.
+    public static GeoPoint Move(GeoPoint from, double heading, double meters)
+    {
+        var radians = ToRadians(heading);
+        var north = meters * Math.Cos(radians);
+        var east = meters * Math.Sin(radians);
+        return new GeoPoint(
+            from.Lon + east / (MetersPerDegree * Math.Cos(ToRadians(from.Lat))),
+            from.Lat + north / MetersPerDegree);
+    }
 
     // Great-circle distance in meters (haversine formula).
     public static double Distance(GeoPoint a, GeoPoint b)
@@ -20,18 +33,8 @@ public static class GeoMath
     }
 
     // The point a fraction t of the way along the straight longitude/latitude line from a to b.
-    // PostGIS checks routes along this same line, so ships follow exactly the path it approved.
     public static GeoPoint Lerp(GeoPoint a, GeoPoint b, double t) =>
         new(a.Lon + (b.Lon - a.Lon) * t, a.Lat + (b.Lat - a.Lat) * t);
-
-    // Compass heading from one point to another: 0 = north, 90 = east.
-    public static double Heading(GeoPoint from, GeoPoint to)
-    {
-        var east = (to.Lon - from.Lon) * Math.Cos(ToRadians((from.Lat + to.Lat) / 2));
-        var north = to.Lat - from.Lat;
-        var degrees = Math.Atan2(east, north) * 180 / Math.PI;
-        return (degrees + 360) % 360;
-    }
 
     public static bool IsValid(GeoPoint point) =>
         double.IsFinite(point.Lon) && double.IsFinite(point.Lat)

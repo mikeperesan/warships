@@ -5,43 +5,86 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Warships</title>
     <link rel="stylesheet" href="/css/site.css">
+    <!-- Lets our modules write `import * as THREE from "three"`. three.js is served from our own server. -->
+    <script type="importmap">
+        { "imports": { "three": "/lib/three/three.module.js" } }
+    </script>
 </head>
 <body>
     <main id="home">
         <h1>Warships</h1>
-        <p>Command three ships in a real-world sea. Your fleet sails until its last ship sinks.</p>
+        <p>Captain a warship in a real-world sea, alongside two teammates. Your team sails until its last ship sinks.</p>
         <p id="account" class="status"></p>
 
-        <section id="lobby" hidden>
-            <h2>Choose a sea</h2>
-            <p class="status">Your fleet stays in this sea until all three ships sink.</p>
-            <div id="sea-list" class="sea-list"></div>
+        <section id="lobby"></section>
 
+        <section id="how-to-play">
             <h2>How to play</h2>
             <ul class="help">
-                <li>Tap one of your ships (yellow) to select it, then tap the water to sail there.</li>
-                <li>To shoot, turn on Fire mode and tap a target. On a computer you can also right-click, or press F.</li>
-                <li>Shells take 1.5 seconds to land, so aim ahead of moving ships.</li>
-                <li>Everything inside the red circle when a shell lands takes a hit. Two hits sink a ship.</li>
-                <li>Keys: 1, 2, 3 select a ship. Z switches between close-up and the whole sea.</li>
+                <li>Pick a sea, then join a team in port as its battleship (slow, takes 3 hits), destroyer (2 hits) or patrol boat (fast, 1 hit). A team sets sail when all three ships have captains, or 60 seconds after its first captain joins.</li>
+                <li>You're on your ship's bridge. Steer with the Port and Starboard buttons (or A/D, or the arrow keys) and set your speed with Stop, Half and Full (or W/S).</li>
+                <li>Aim by tapping the sea or the radar, then press Fire (or Space). Missiles take 1.5 seconds to land, so aim ahead of moving ships.</li>
+                <li>Everything inside the red circle when a missile lands takes a hit. Teammates can't hurt each other.</li>
+                <li>The radar shows every ship: your team in green, other teams in their colors. Use − and + to change its range, up to the whole sea. Drag the view to look around; C looks ahead again.</li>
             </ul>
         </section>
     </main>
 
     <div id="game" hidden>
-        <canvas id="map"></canvas>
-        <div class="hud hud-top">
-            <strong id="sea-name"></strong>
-            <span id="sea-players" class="status"></span>
-            <button id="fire-button" type="button">Fire mode: off</button>
-            <button id="zoom-button" type="button">Whole sea</button>
-            <div id="feed" class="feed"></div>
+        <div class="bridge">
+            <canvas id="view"></canvas>
+            <div class="window-frame"></div>
+            <div class="bridge-top">
+                <strong id="sea-name"></strong>
+                <span id="team-name" class="team-name"></span>
+                <button id="look-ahead" type="button" hidden>Look ahead</button>
+                <div id="feed" class="feed"></div>
+            </div>
+            <div id="banner" class="banner" hidden></div>
         </div>
-        <div id="fleet" class="hud hud-bottom"></div>
+
+        <div class="console">
+            <div class="panel radar-panel">
+                <canvas id="radar"></canvas>
+                <div class="row">
+                    <button id="range-down" type="button" aria-label="Shorter radar range">−</button>
+                    <span id="range-label" class="readout"></span>
+                    <button id="range-up" type="button" aria-label="Longer radar range">+</button>
+                </div>
+            </div>
+
+            <div class="panel helm">
+                <div class="row"><span class="label">Heading</span><strong id="heading" class="readout"></strong></div>
+                <div class="row"><span class="label">Speed</span><strong id="speed" class="readout"></strong></div>
+                <div class="row">
+                    <button id="rudder-left" type="button" aria-label="Turn left (port)">◀<span class="word"> Port</span></button>
+                    <button id="rudder-right" type="button" aria-label="Turn right (starboard)"><span class="word">Starboard </span>▶</button>
+                </div>
+                <div class="row">
+                    <button data-throttle="0" type="button">Stop</button>
+                    <button data-throttle="1" type="button">Half</button>
+                    <button data-throttle="2" type="button">Full</button>
+                </div>
+            </div>
+
+            <div class="panel weapons">
+                <div class="row"><span class="label">Target</span><strong id="target" class="readout"></strong></div>
+                <div class="reload"><div id="reload-bar"></div></div>
+                <button id="fire-button" class="fire" type="button">FIRE</button>
+                <div class="row"><span class="label">Hull</span><strong id="hull" class="readout"></strong></div>
+            </div>
+
+            <div class="panel crew-panel">
+                <span class="label">Your team</span>
+                <ul id="crew"></ul>
+                <button id="leave-button" type="button">Leave battle</button>
+            </div>
+        </div>
+
         <div id="results" class="results" hidden>
-            <h2>Your fleet was sunk</h2>
+            <h2 id="results-title"></h2>
             <dl id="stats"></dl>
-            <button id="play-again" type="button">Choose a sea</button>
+            <button id="back-to-port" type="button">Back to port</button>
         </div>
     </div>
 

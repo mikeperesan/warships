@@ -6,13 +6,27 @@ body {
 }
 
 main {
-    max-width: 40rem;
-    margin: 4rem auto;
+    max-width: 44rem;
+    margin: 3rem auto;
     padding: 0 1rem;
 }
 
 a {
     color: #7cc4ef;
+}
+
+h2 {
+    font-size: 1.2rem;
+    margin-top: 2rem;
+}
+
+h3 {
+    font-size: 1rem;
+    margin: 1.5rem 0 0.5rem;
+}
+
+[hidden] {
+    display: none !important;
 }
 
 .status {
@@ -22,6 +36,8 @@ a {
 .error {
     color: #ff9b8f;
 }
+
+/* ---- Forms (login and register pages) ---- */
 
 form {
     display: flex;
@@ -40,10 +56,6 @@ label {
     margin-top: 0.5rem;
 }
 
-[hidden] {
-    display: none !important;
-}
-
 button {
     background: #12415e;
     color: #e8f1f7;
@@ -57,36 +69,70 @@ button:hover:not(:disabled) {
 }
 
 button:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: default;
 }
 
 button.active {
-    background: #b3412f;
-    border-color: #ff8a73;
+    background: #2f7a4a;
+    border-color: #6be585;
 }
 
-button.selected {
-    border-color: #ffd166;
-    box-shadow: 0 0 0 1px #ffd166;
-}
-
-h2 {
-    font-size: 1.2rem;
-    margin-top: 2rem;
+button.link {
+    background: none;
+    border: none;
+    color: #7cc4ef;
+    padding: 0;
 }
 
 /* ---- Lobby ---- */
 
-.sea-list {
+.sea-list,
+.class-choices {
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
-    max-width: 24rem;
+    max-width: 28rem;
 }
 
-.sea-list button {
+.sea-list button,
+.class-choices button {
     text-align: left;
+}
+
+.team-card {
+    border: 1px solid #2f6f96;
+    border-radius: 8px;
+    padding: 0.6rem 0.8rem;
+    margin-bottom: 0.6rem;
+    max-width: 28rem;
+}
+
+.team-card.mine {
+    border-color: #6be585;
+}
+
+.team-heading {
+    margin-bottom: 0.4rem;
+}
+
+.team-slot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.2rem 0;
+    color: #c3d6e3;
+}
+
+.team-slot .captain {
+    color: #e8f1f7;
+    font-weight: 600;
+}
+
+.my-team {
+    border-left: 3px solid #6be585;
+    padding-left: 0.8rem;
 }
 
 .help {
@@ -95,54 +141,65 @@ h2 {
     padding-left: 1.2rem;
 }
 
-/* ---- Game screen ---- */
+/* ---- The bridge: 3D view through the windows, console below ---- */
 
 #game {
     position: fixed;
     inset: 0;
-    background: #06141f;
+    display: flex;
+    flex-direction: column;
+    background: #161d23;
 }
 
-#map {
+.bridge {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 40%;
+}
+
+#view {
     display: block;
     width: 100%;
     height: 100%;
-    touch-action: none;   /* taps go to the game instead of scrolling the page */
-    cursor: pointer;
-}
-
-#map.aiming {
+    touch-action: none;   /* taps and drags go to the game, not page scrolling */
     cursor: crosshair;
 }
 
-.hud {
+/* Window frames and two mullions, drawn over the 3D view. */
+.window-frame {
     position: absolute;
-    left: 0;
-    right: 0;
+    inset: 0;
+    pointer-events: none;
+    border: 10px solid #232c33;
+    box-shadow: inset 0 0 50px rgba(0, 0, 0, 0.55);
+    background: linear-gradient(to right,
+        transparent calc(33.3% - 4px), #232c33 calc(33.3% - 4px),
+        #232c33 calc(33.3% + 4px), transparent calc(33.3% + 4px),
+        transparent calc(66.6% - 4px), #232c33 calc(66.6% - 4px),
+        #232c33 calc(66.6% + 4px), transparent calc(66.6% + 4px));
+}
+
+.bridge-top {
+    position: absolute;
+    top: 14px;
+    left: 18px;
+    right: 18px;
     display: flex;
     flex-wrap: wrap;
-    gap: 0.5rem;
     align-items: center;
-    padding: 0.5rem;
-    pointer-events: none;   /* clicks fall through to the map... */
+    gap: 0.6rem;
+    pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
 }
 
-.hud > button {
-    pointer-events: auto;   /* ...except on buttons */
+.bridge-top button {
+    pointer-events: auto;
 }
 
-.hud-top {
-    top: 0;
-    background: linear-gradient(rgba(6, 20, 31, 0.9), transparent);
+.team-name {
+    color: #6be585;
 }
 
-.hud-bottom {
-    bottom: 0;
-    justify-content: center;
-    background: linear-gradient(transparent, rgba(6, 20, 31, 0.9));
-}
-
-/* News like "alice sank one of bob's ships", on its own row under the top buttons. */
 .feed {
     flex-basis: 100%;
     display: flex;
@@ -158,12 +215,127 @@ h2 {
     border-radius: 4px;
 }
 
+.banner {
+    position: absolute;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    max-width: 80%;
+    padding: 0.4rem 0.8rem;
+    border-radius: 6px;
+    background: rgba(120, 30, 20, 0.85);
+    text-align: center;
+    pointer-events: none;
+}
+
+.console {
+    flex: 0 0 auto;
+    display: grid;
+    grid-template-columns: minmax(170px, 240px) repeat(3, minmax(0, 1fr));
+    gap: 0.6rem;
+    padding: 0.6rem;
+    background: #1b232a;
+    border-top: 3px solid #2b3740;
+    max-height: 55vh;
+    overflow-y: auto;
+}
+
+.panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    min-width: 0;   /* let panels shrink on narrow screens instead of overflowing */
+    padding: 0.5rem;
+    background: #10171c;
+    border: 1px solid #2b3740;
+    border-radius: 6px;
+}
+
+.panel .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+}
+
+.panel .row button {
+    flex: 1 1 0;
+}
+
+.label {
+    color: #8aa3b4;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.readout {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    color: #9be7a8;
+}
+
+.readout.warning {
+    color: #ff9b8f;
+}
+
+#radar {
+    width: 100%;
+    aspect-ratio: 1;
+    touch-action: none;
+    cursor: crosshair;
+}
+
+#rudder-left,
+#rudder-right {
+    padding: 0.7rem 0.4rem;
+    user-select: none;
+}
+
+.reload {
+    height: 6px;
+    background: #2b3740;
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+#reload-bar {
+    height: 100%;
+    width: 100%;
+    background: #ffb238;
+}
+
+button.fire {
+    padding: 0.9rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    background: #8f2a1f;
+    border-color: #ff6b5b;
+}
+
+button.fire:hover:not(:disabled) {
+    background: #a83325;
+}
+
+#crew {
+    margin: 0;
+    padding-left: 1rem;
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+/* After your ship sinks, the helm and weapons go dark. */
+#game.sunk .helm,
+#game.sunk .weapons {
+    opacity: 0.35;
+    pointer-events: none;
+}
+
 .results {
     position: absolute;
-    top: 50%;
+    top: 40%;
     left: 50%;
     transform: translate(-50%, -50%);
-    min-width: 16rem;
+    min-width: 17rem;
     padding: 1rem 1.5rem;
     background: rgba(6, 20, 31, 0.95);
     border: 1px solid #2f6f96;
@@ -183,4 +355,64 @@ h2 {
 .results dd {
     margin: 0;
     text-align: right;
+}
+
+/* Phones: radar and helm side by side, weapons and crew below, everything smaller. */
+@media (max-width: 760px) {
+    .bridge {
+        min-height: 42%;
+    }
+
+    .console {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 0.4rem;
+        padding: 0.4rem;
+        max-height: 58vh;
+    }
+
+    .panel {
+        gap: 0.3rem;
+        padding: 0.35rem;
+    }
+
+    .console button {
+        padding: 0.4rem 0.3rem;
+        font-size: 0.85rem;
+    }
+
+    #rudder-left,
+    #rudder-right {
+        padding: 0.6rem 0.3rem;
+        font-size: 1.1rem;
+    }
+
+    .console button.fire {
+        padding: 0.8rem 0.3rem;
+    }
+
+    .word {
+        display: none;   /* just the arrows on the rudder buttons */
+    }
+
+    .readout {
+        font-size: 0.85rem;
+    }
+
+    .label {
+        font-size: 0.65rem;
+    }
+
+    .window-frame {
+        border-width: 6px;
+        background: none;
+    }
+
+    #crew {
+        font-size: 0.75rem;
+        padding-left: 0.8rem;
+    }
+
+    .bridge-top {
+        font-size: 0.85rem;
+    }
 }

@@ -10,9 +10,9 @@ namespace Warships.App.Geo;
 // All values are passed as parameters ($1, $2, ...), never pasted into SQL.
 public class GeoStore(NpgsqlDataSource db)
 {
+    public QueryTimer WaterChecks { get; } = new();
     public QueryTimer PositionWrites { get; } = new();
     public QueryTimer SplashQueries { get; } = new();
-    public QueryTimer RouteQueries { get; } = new();
     public QueryTimer SpawnQueries { get; } = new();
 
     private readonly ConcurrentDictionary<string, string> _mapCache = new();
@@ -21,8 +21,8 @@ public class GeoStore(NpgsqlDataSource db)
     // for a pooled connection. Only the loop uses it, one query at a time.
     private NpgsqlConnection? _loopConnection;
 
-    // Route and spawn queries run off the game loop. Capping how many run at once keeps a
-    // burst of clicks from swamping the database (and slowing the loop's own queries).
+    // Spawn queries run off the game loop. Capping how many run at once keeps a burst of
+    // teams launching from swamping the database (and slowing the loop's own queries).
     private readonly SemaphoreSlim _backgroundSlots = new(4);
 
     // Creates the tables, then reloads the map from GeoData/ so the database always
@@ -72,7 +72,7 @@ public class GeoStore(NpgsqlDataSource db)
             );
             CREATE INDEX IF NOT EXISTS ship_positions_pos_idx ON ship_positions USING GIST (pos);
 
-            -- One row per finished life, for stats.
+            -- One row per player per game, for stats.
             CREATE TABLE IF NOT EXISTS lives (
                 id          INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 user_id     INTEGER NOT NULL,
@@ -84,6 +84,7 @@ public class GeoStore(NpgsqlDataSource db)
                 hits        INTEGER NOT NULL,
                 ships_sunk  INTEGER NOT NULL
             );
+            ALTER TABLE lives ADD COLUMN IF NOT EXISTS ship_class TEXT;
 
             TRUNCATE seas, water_parts, land, ship_positions;
             """);
@@ -158,95 +159,55 @@ public class GeoStore(NpgsqlDataSource db)
         return json;
     }
 
-    // How far along the straight line from `from` to `to` a ship can sail before it would
-    // hit land or leave its sea: 0 = not at all, 1 = all the way.
-    public Task<double> ClipRouteAsync(string seaId, GeoPoint from, GeoPoint to) => InBackgroundSlot(() => RouteQueries.Time(async () =>
+    // Runs on every game tick, for every moving ship: is the spot it's about to sail into
+    // still on its sea's water? Returns the ships that would hit land or leave the sea.
+    // One query for all ships. Each spot is tested only against the small, indexed
+    // water_parts pieces around it (ST_Covers uses the GiST index).
+    public Task<HashSet<int>> FindOffWaterAsync(IReadOnlyList<(int ShipId, string SeaId, GeoPoint Spot)> moves) => WaterChecks.Time(async () =>
     {
-        var length = GeoMath.Distance(from, to);
-        if (length < 1)
-        {
-            return 0.0;
-        }
-
-        // Cut the route line by the water polygon, then find the piece of line that
-        // starts where the ship is. Its far end is where the ship has to stop.
-        await using var command = db.CreateCommand("""
-            WITH route AS (
-                SELECT ST_SetSRID(ST_MakeLine(ST_MakePoint($2, $3), ST_MakePoint($4, $5)), 4326) AS line
-            ),
-            pieces AS (
-                SELECT ST_LineLocatePoint(r.line, ST_StartPoint(p.geom)) AS a,
-                       ST_LineLocatePoint(r.line, ST_EndPoint(p.geom)) AS b
-                FROM route r
-                JOIN seas s ON s.id = $1
-                CROSS JOIN LATERAL ST_Dump(ST_Intersection(r.line, s.water)) p
-                WHERE ST_GeometryType(p.geom) = 'ST_LineString'
+        await using var command = new NpgsqlCommand("""
+            SELECT t.id
+            FROM unnest($1::integer[], $2::text[], $3::float8[], $4::float8[]) AS t (id, sea, lon, lat)
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM water_parts wp
+                WHERE wp.sea_id = t.sea
+                  AND ST_Covers(wp.geom, ST_SetSRID(ST_MakePoint(t.lon, t.lat), 4326))
             )
-            SELECT least(a, b) AS piece_start, greatest(a, b) AS piece_end
-            FROM pieces
-            ORDER BY piece_start
-            LIMIT 1
-            """);
-        command.Parameters.AddWithValue(seaId);
-        command.Parameters.AddWithValue(from.Lon);
-        command.Parameters.AddWithValue(from.Lat);
-        command.Parameters.AddWithValue(to.Lon);
-        command.Parameters.AddWithValue(to.Lat);
+            """, await LoopConnectionAsync());
+        command.Parameters.Add(new NpgsqlParameter { Value = moves.Select(m => m.ShipId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = moves.Select(m => m.SeaId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = moves.Select(m => m.Spot.Lon).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = moves.Select(m => m.Spot.Lat).ToArray() });
 
+        var offWater = new HashSet<int>();
         await using var reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
+        while (await reader.ReadAsync())
         {
-            return 0.0;
+            offWater.Add(reader.GetInt32(0));
         }
-        var pieceStart = reader.GetDouble(0);
-        var pieceEnd = reader.GetDouble(1);
+        return offWater;
+    });
 
-        // The first piece of water has to start at the ship (allowing 1 km for rounding).
-        if (pieceStart * length > 1000)
-        {
-            return 0.0;
-        }
-        if (pieceEnd >= 0.999999)
-        {
-            return 1.0;
-        }
-        // Stop 500 m short of the coast, so the ship stays in the water.
-        return Math.Max(0, pieceEnd - 500 / length);
-    }));
-
-    // Starting spots for a new fleet. Pick 25 random spots on the sea's water and keep the
-    // one farthest from every ship already there. Then scatter the fleet around it, keeping
-    // only spots on water. The center itself comes last, as a fallback.
-    public Task<List<GeoPoint>> SpawnPointsAsync(string seaId, double spreadMeters, int count) => InBackgroundSlot(() => SpawnQueries.Time(async () =>
+    // Starting spots for a team's ships. Pick 40 random spots on the sea's water, keep the
+    // 12 farthest from every ship already there, and hand out `count` of those at random.
+    public Task<List<GeoPoint>> SpawnPointsAsync(string seaId, int count) => InBackgroundSlot(() => SpawnQueries.Time(async () =>
     {
         await using var command = db.CreateCommand("""
             WITH candidates AS (
-                SELECT (ST_Dump(ST_GeneratePoints(water, 25))).geom AS point FROM seas WHERE id = $1
+                SELECT (ST_Dump(ST_GeneratePoints(water, 40))).geom AS point FROM seas WHERE id = $1
             ),
-            best AS (
+            safest AS (
                 SELECT c.point
                 FROM candidates c
                 ORDER BY (SELECT min(ST_Distance(c.point::geography, sp.pos))
                           FROM ship_positions sp
                           WHERE sp.sea_id = $1) DESC NULLS FIRST
-                LIMIT 1
-            ),
-            around AS (
-                SELECT (ST_Dump(ST_GeneratePoints(ST_Buffer(best.point::geography, $2)::geometry, 12))).geom AS spot
-                FROM best
-            ),
-            on_water AS (
-                SELECT a.spot
-                FROM around a
-                WHERE EXISTS (SELECT 1 FROM water_parts wp WHERE wp.sea_id = $1 AND ST_Covers(wp.geom, a.spot))
-                LIMIT $3
+                LIMIT 12
             )
-            SELECT ST_X(spot), ST_Y(spot) FROM on_water
-            UNION ALL
-            SELECT ST_X(point), ST_Y(point) FROM best
+            SELECT ST_X(point), ST_Y(point) FROM safest ORDER BY random() LIMIT $2
             """);
         command.Parameters.AddWithValue(seaId);
-        command.Parameters.AddWithValue(spreadMeters);
         command.Parameters.AddWithValue(count);
 
         var spots = new List<GeoPoint>();
@@ -259,11 +220,7 @@ public class GeoStore(NpgsqlDataSource db)
         {
             throw new InvalidOperationException($"No spawn spots found in sea {seaId}.");
         }
-        while (spots.Count < count)
-        {
-            spots.Add(spots[^1]);
-        }
-        return spots.Take(count).ToList();
+        return spots;
     }));
 
     // Records where every ship is. Two statements in one round trip: drop ships that are
@@ -277,7 +234,7 @@ public class GeoStore(NpgsqlDataSource db)
         for (var i = 0; i < ships.Count; i++)
         {
             ids[i] = ships[i].Id;
-            seaIds[i] = ships[i].Owner.Sea.Id;
+            seaIds[i] = ships[i].Sea.Id;
             lons[i] = ships[i].Position.Lon;
             lats[i] = ships[i].Position.Lat;
         }
@@ -327,17 +284,18 @@ public class GeoStore(NpgsqlDataSource db)
     public async Task SaveLifeAsync(Player player, DateTime endedAt)
     {
         await using var command = db.CreateCommand("""
-            INSERT INTO lives (user_id, username, sea_id, started_at, ended_at, shots_fired, hits, ships_sunk)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO lives (user_id, username, sea_id, started_at, ended_at, shots_fired, hits, ships_sunk, ship_class)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """);
         command.Parameters.AddWithValue(player.UserId);
         command.Parameters.AddWithValue(player.Username);
-        command.Parameters.AddWithValue(player.Sea.Id);
+        command.Parameters.AddWithValue(player.Team.Sea.Id);
         command.Parameters.AddWithValue(player.JoinedAt);
         command.Parameters.AddWithValue(endedAt);
         command.Parameters.AddWithValue(player.ShotsFired);
         command.Parameters.AddWithValue(player.Hits);
         command.Parameters.AddWithValue(player.ShipsSunk);
+        command.Parameters.AddWithValue(player.ShipClass.Id);
         await command.ExecuteNonQueryAsync();
     }
 

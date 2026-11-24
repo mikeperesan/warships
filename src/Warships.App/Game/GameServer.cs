@@ -8,13 +8,18 @@ namespace Warships.App.Game;
 // Runs every sea. Game state is only ever changed on the game loop (TickAsync).
 // Other threads (WebSocket connections, finished PostGIS queries) hand their work to
 // the loop through _inbox, so the game state needs no locks.
+//
+// A player's path: browse the seas -> look at one sea's teams -> join a team in port
+// -> the team launches -> captain one ship -> (ship sinks: watch the team) -> the whole
+// team is sunk -> results -> back to that sea's teams.
 public class GameServer(GeoStore geo, ILogger<GameServer> logger)
 {
     private readonly ConcurrentQueue<Action> _inbox = new();
     private readonly Dictionary<string, Sea> _seas = [];
     private readonly Dictionary<int, PlayerConnection> _connections = [];   // by user id
     private int _nextShipId = 1;
-    private int _nextShellId = 1;
+    private int _nextTeamId = 1;
+    private int _nextMissileId = 1;
     private TimeSpan _lastTick = GameClock.Now;
     private TimeSpan _nextLobbyUpdate;
     private bool _positionsWereEmpty;
@@ -78,8 +83,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         }
     }
 
-    // Reads one command from the browser and queues it for the game loop.
-    // The loop checks that the ship belongs to this connection's user before using it.
+    // Reads one command from the browser and queues it for the game loop. Ship commands
+    // never name a ship: they always go to the ship this connection's user captains.
     private void HandleMessage(PlayerConnection connection, byte[] data)
     {
         if (!connection.AllowCommand())
@@ -92,19 +97,34 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             var message = document.RootElement;
             switch (message.GetProperty("type").GetString())
             {
-                case "join":
-                    var seaId = message.GetProperty("sea").GetString() ?? "";
-                    _inbox.Enqueue(() => Join(connection, seaId));
+                case "watch":
+                    var watchSea = message.TryGetProperty("sea", out var sea) && sea.ValueKind == JsonValueKind.String
+                        ? sea.GetString()
+                        : null;
+                    _inbox.Enqueue(() => Watch(connection, watchSea));
                     break;
-                case "move":
-                    var shipToMove = message.GetProperty("ship").GetInt32();
-                    var destination = ReadPoint(message.GetProperty("to"));
-                    _inbox.Enqueue(() => Move(connection, shipToMove, destination));
+                case "join":
+                    var joinSea = message.GetProperty("sea").GetString() ?? "";
+                    int? teamId = message.TryGetProperty("team", out var team) && team.ValueKind == JsonValueKind.Number
+                        ? team.GetInt32()
+                        : null;
+                    var shipClass = message.GetProperty("ship").GetString() ?? "";
+                    _inbox.Enqueue(() => Join(connection, joinSea, teamId, shipClass));
+                    break;
+                case "leave":
+                    _inbox.Enqueue(() => Leave(connection));
+                    break;
+                case "helm":
+                    var rudder = Math.Clamp(message.GetProperty("rudder").GetInt32(), -1, 1);
+                    _inbox.Enqueue(() => Helm(connection, rudder));
+                    break;
+                case "throttle":
+                    var level = Math.Clamp(message.GetProperty("level").GetInt32(), 0, Balance.ThrottleLevels);
+                    _inbox.Enqueue(() => SetThrottle(connection, level));
                     break;
                 case "fire":
-                    var shipToFire = message.GetProperty("ship").GetInt32();
                     var target = ReadPoint(message.GetProperty("at"));
-                    _inbox.Enqueue(() => Fire(connection, shipToFire, target));
+                    _inbox.Enqueue(() => Fire(connection, target));
                     break;
             }
         }
@@ -135,16 +155,11 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             work();
         }
 
-        foreach (var sea in _seas.Values)
-        {
-            foreach (var ship in sea.Ships.Values)
-            {
-                ship.Advance(sea.SpeedMetersPerSecond * seconds);
-            }
-        }
+        LaunchReadyTeams(now);
+        await MoveShipsAsync(seconds);
 
-        // Objective 4: PostGIS gets every ship's position on every tick, so the splash
-        // queries below see exactly where ships are right now.
+        // PostGIS gets every ship's position on every tick, so the splash queries below
+        // see exactly where ships are right now.
         var allShips = _seas.Values.SelectMany(sea => sea.Ships.Values).ToList();
         if (allShips.Count > 0 || !_positionsWereEmpty)
         {
@@ -161,11 +176,11 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
 
         foreach (var sea in _seas.Values)
         {
-            var landed = sea.Shells.Where(shell => shell.LandsAt <= now).ToList();
-            foreach (var shell in landed)
+            var landed = sea.Missiles.Where(missile => missile.LandsAt <= now).ToList();
+            foreach (var missile in landed)
             {
-                sea.Shells.Remove(shell);
-                await LandShellAsync(sea, shell, now);
+                sea.Missiles.Remove(missile);
+                await LandMissileAsync(sea, missile, now);
             }
         }
 
@@ -176,12 +191,121 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
 
         if (now >= _nextLobbyUpdate)
         {
-            SendLobbyToIdlePlayers();
+            foreach (var connection in _connections.Values)
+            {
+                SendLobbyView(connection);
+            }
             _nextLobbyUpdate = now + TimeSpan.FromSeconds(1);
         }
 
-        PlayerCount = _seas.Values.Sum(sea => sea.Players.Count);
+        PlayerCount = _seas.Values.Sum(sea => sea.Teams.Sum(team => team.Crew.Count));
         ShipCount = allShips.Count;
+    }
+
+    // Objective 4: every moving ship's next position is checked against the real
+    // coastline (and the sea's edge) with one PostGIS query per tick.
+    private async Task MoveShipsAsync(double seconds)
+    {
+        var moves = new List<(Ship Ship, GeoPoint Next)>();
+        foreach (var sea in _seas.Values)
+        {
+            foreach (var ship in sea.Ships.Values)
+            {
+                ship.Turn(seconds);
+                if (ship.Throttle > 0)
+                {
+                    moves.Add((ship, ship.NextPosition(sea.FullSpeedMetersPerSecond, seconds)));
+                }
+                else
+                {
+                    ship.Aground = false;
+                }
+            }
+        }
+        if (moves.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<int> offWater;
+        try
+        {
+            offWater = await geo.FindOffWaterAsync(moves.Select(m => (m.Ship.Id, m.Ship.Sea.Id, m.Next)).ToList());
+        }
+        catch (Exception e)
+        {
+            // Without an answer, nobody moves this tick rather than risk sailing onto land.
+            logger.LogError(e, "Water check failed");
+            offWater = moves.Select(m => m.Ship.Id).ToHashSet();
+        }
+
+        foreach (var (ship, next) in moves)
+        {
+            ship.Aground = offWater.Contains(ship.Id);
+            if (!ship.Aground)
+            {
+                ship.Position = next;
+            }
+        }
+    }
+
+    // A team sets sail when it's full, or when its countdown runs out.
+    private void LaunchReadyTeams(TimeSpan now)
+    {
+        foreach (var sea in _seas.Values)
+        {
+            var ready = sea.Teams.Where(team => team.State == TeamState.Forming && (team.IsFull || now >= team.LaunchAt)).ToList();
+            foreach (var team in ready)
+            {
+                team.State = TeamState.Launching;
+                SendSeaViewToWatchers(sea);
+                RunInBackground(async () =>
+                {
+                    try
+                    {
+                        var spots = await geo.SpawnPointsAsync(sea.Id, Balance.Classes.Length);
+                        _inbox.Enqueue(() => PutTeamToSea(team, spots));
+                    }
+                    catch
+                    {
+                        _inbox.Enqueue(() => team.State = TeamState.Forming);   // try again next tick
+                        throw;
+                    }
+                });
+            }
+        }
+    }
+
+    private void PutTeamToSea(Team team, List<GeoPoint> spots)
+    {
+        var sea = team.Sea;
+        if (team.Crew.Count == 0)
+        {
+            sea.Teams.Remove(team);
+            return;
+        }
+
+        var now = GameClock.Now;
+        var index = 0;
+        foreach (var player in team.Crew.Values)
+        {
+            var ship = new Ship(_nextShipId++, player, spots[index++ % spots.Count], heading: Random.Shared.Next(360))
+            {
+                ProtectedUntil = now + Balance.SpawnProtection,
+            };
+            player.Ship = ship;
+            player.LaunchedAt = now;
+            sea.Ships[ship.Id] = ship;
+        }
+        team.State = TeamState.AtSea;
+        team.LaunchedAt = now;
+        sea.RosterChanged = true;
+
+        foreach (var player in team.Crew.Values)
+        {
+            player.Connection.Send(LaunchedMessage(player));
+        }
+        SendSeaViewToWatchers(sea);
     }
 
     // ---- Things players do (all run on the game loop) ----
@@ -193,7 +317,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         {
             if (old.Player is not null)
             {
-                EndLife(old.Player, GameClock.Now, sunk: false);
+                RemovePlayer(old.Player, GameClock.Now, sendResults: false);
             }
             old.Send(Json(new { type = "replaced" }));
             old.Close();
@@ -201,14 +325,14 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
 
         _connections[connection.UserId] = connection;
         connection.Send(Json(new { type = "hello", you = connection.UserId, username = connection.Username }));
-        connection.Send(LobbyMessage());
+        SendLobbyView(connection);
     }
 
     private void Disconnect(PlayerConnection connection)
     {
         if (connection.Player is not null)
         {
-            EndLife(connection.Player, GameClock.Now, sunk: false);
+            RemovePlayer(connection.Player, GameClock.Now, sendResults: false);
         }
         if (IsCurrent(connection))
         {
@@ -216,150 +340,121 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         }
     }
 
-    private void Join(PlayerConnection connection, string seaId)
+    // Look at one sea's teams (seaId) or at the list of seas (null).
+    private void Watch(PlayerConnection connection, string? seaId)
     {
-        if (!IsCurrent(connection) || connection.Player is not null || connection.Joining
+        if (!IsCurrent(connection) || connection.Player is not null)
+        {
+            return;   // in a team: stay with it
+        }
+        connection.Watching = seaId is not null && _seas.TryGetValue(seaId, out var sea) ? sea : null;
+        SendLobbyView(connection);
+    }
+
+    // Join a team in port as the captain of one kind of ship. No team id = start a new team.
+    private void Join(PlayerConnection connection, string seaId, int? teamId, string shipClassId)
+    {
+        var shipClass = Balance.Classes.FirstOrDefault(c => c.Id == shipClassId);
+        if (!IsCurrent(connection) || connection.Player is not null || shipClass is null
             || !_seas.TryGetValue(seaId, out var sea))
         {
             return;
         }
 
-        connection.Joining = true;
-        RunInBackground(async () =>
+        Team? team;
+        if (teamId is null)
         {
-            try
-            {
-                var spots = await geo.SpawnPointsAsync(sea.Id, sea.SpawnSpreadMeters, Balance.ShipsPerPlayer);
-                _inbox.Enqueue(() => AddFleet(connection, sea, spots));
-            }
-            catch
-            {
-                _inbox.Enqueue(() => connection.Joining = false);
-                throw;
-            }
-        });
-    }
-
-    private void AddFleet(PlayerConnection connection, Sea sea, List<GeoPoint> spots)
-    {
-        connection.Joining = false;
-        if (!IsCurrent(connection) || connection.Player is not null)
+            var number = sea.NextTeamNumber++;
+            team = new Team(_nextTeamId++, $"Team {number}", number - 1, sea, GameClock.Now + Balance.LaunchCountdown);
+            sea.Teams.Add(team);
+        }
+        else
         {
-            return;
+            team = sea.Teams.FirstOrDefault(t => t.Id == teamId && t.State == TeamState.Forming);
+            if (team is null || team.Crew.ContainsKey(shipClass.Id))
+            {
+                return;   // gone, already launched, or that ship is taken
+            }
         }
 
-        var now = GameClock.Now;
-        var player = new Player(connection, sea);
-        foreach (var spot in spots)
-        {
-            var ship = new Ship(_nextShipId++, player, spot) { ProtectedUntil = now + Balance.SpawnProtection };
-            player.Ships.Add(ship);
-            sea.Ships[ship.Id] = ship;
-        }
-        sea.Players[player.UserId] = player;
-        sea.RosterChanged = true;
+        var player = new Player(connection, team, shipClass);
+        team.Crew[shipClass.Id] = player;
         connection.Player = player;
-
-        connection.Send(Json(new
-        {
-            type = "joined",
-            sea = new { id = sea.Id, name = sea.Name },
-            ships = player.Ships.Select(ship => ship.Id),
-            rules = new
-            {
-                gunRangeMeters = sea.GunRangeMeters,
-                splashRadiusMeters = sea.SplashRadiusMeters,
-                speedMetersPerSecond = sea.SpeedMetersPerSecond,
-                reloadMs = Balance.Reload.TotalMilliseconds,
-                flightMs = Balance.ShellFlight.TotalMilliseconds,
-                shipHealth = Balance.ShipHealth,
-            },
-        }));
+        connection.Watching = sea;
+        SendSeaViewToWatchers(sea);
     }
 
-    private void Move(PlayerConnection connection, int shipId, GeoPoint target)
+    // Leave your team: in port, just step off. At sea (or watching after sinking), your
+    // ship leaves the game and you get your results.
+    private void Leave(PlayerConnection connection)
     {
-        var ship = OwnShip(connection, shipId);
-        if (ship is null)
+        if (connection.Player is { } player)
         {
-            return;
+            RemovePlayer(player, GameClock.Now, sendResults: player.Team.State == TeamState.AtSea);
         }
-
-        var sea = ship.Owner.Sea;
-        var from = ship.Position;
-        var request = ++ship.LatestRouteRequest;
-
-        // Ask PostGIS how far the ship can go before land or the sea's edge, without
-        // holding up the game loop. The answer comes back through the inbox.
-        RunInBackground(async () =>
-        {
-            var fraction = await geo.ClipRouteAsync(sea.Id, from, target);
-            _inbox.Enqueue(() =>
-            {
-                if (!sea.Ships.ContainsKey(ship.Id) || ship.LatestRouteRequest != request)
-                {
-                    return;
-                }
-                if (fraction <= 0)
-                {
-                    ship.Stop();
-                }
-                else
-                {
-                    ship.SailTo(GeoMath.Lerp(from, target, fraction));
-                }
-            });
-        });
+        SendLobbyView(connection);
     }
 
-    private void Fire(PlayerConnection connection, int shipId, GeoPoint target)
+    private void Helm(PlayerConnection connection, int rudder)
     {
-        var ship = OwnShip(connection, shipId);
+        if (connection.Player?.Ship is { } ship)
+        {
+            ship.Rudder = rudder;
+        }
+    }
+
+    private void SetThrottle(PlayerConnection connection, int level)
+    {
+        if (connection.Player?.Ship is { } ship)
+        {
+            ship.Throttle = level;
+        }
+    }
+
+    private void Fire(PlayerConnection connection, GeoPoint target)
+    {
+        var ship = connection.Player?.Ship;
         var now = GameClock.Now;
         if (ship is null || ship.ReadyToFireAt > now)
         {
             return;
         }
 
-        var player = ship.Owner;
-        var sea = player.Sea;
+        var player = ship.Captain;
+        var sea = ship.Sea;
 
-        // Out of range: the shell flies as far as it can in that direction.
+        // Out of range: the missile flies as far as it can in that direction.
         var distance = GeoMath.Distance(ship.Position, target);
         if (distance > sea.GunRangeMeters)
         {
             target = GeoMath.Lerp(ship.Position, target, sea.GunRangeMeters / distance);
         }
 
-        var shell = new Shell(_nextShellId++, player, ship.Id, ship.Position, target, now + Balance.ShellFlight);
-        sea.Shells.Add(shell);
+        var missile = new Missile(_nextMissileId++, player, ship.Position, target, now + Balance.MissileFlight);
+        sea.Missiles.Add(missile);
         ship.ReadyToFireAt = now + Balance.Reload;
+        ship.ProtectedUntil = now;   // firing ends spawn protection: no attacking from safety
         player.ShotsFired++;
-
-        // Firing ends spawn protection, so nobody can attack from safety.
-        foreach (var ownShip in player.Ships)
-        {
-            ownShip.ProtectedUntil = now;
-        }
 
         sea.NewShots.Add(new
         {
-            id = shell.Id,
+            id = missile.Id,
             ship = ship.Id,
-            owner = player.UserId,
-            from = Point(shell.From),
-            to = Point(shell.Target),
-            flightMs = Balance.ShellFlight.TotalMilliseconds,
+            captain = player.UserId,
+            team = player.Team.Id,
+            from = Point(missile.From),
+            to = Point(missile.Target),
+            flightMs = Balance.MissileFlight.TotalMilliseconds,
             reloadMs = Balance.Reload.TotalMilliseconds,
         });
     }
 
-    private async Task LandShellAsync(Sea sea, Shell shell, TimeSpan now)
+    private async Task LandMissileAsync(Sea sea, Missile missile, TimeSpan now)
     {
         List<int> nearby;
         try
         {
-            nearby = await geo.ShipsWithinAsync(sea.Id, shell.Target, sea.SplashRadiusMeters);
+            nearby = await geo.ShipsWithinAsync(sea.Id, missile.Target, sea.SplashRadiusMeters);
         }
         catch (Exception e)
         {
@@ -374,80 +469,116 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             {
                 continue;
             }
-            // Your own shells can't hurt you, and new fleets are briefly protected.
-            if (ship.Owner == shell.Owner || ship.ProtectedUntil > now)
+            // Teammates can't hurt each other, and new ships are briefly protected.
+            if (ship.Team == missile.Owner.Team || ship.ProtectedUntil > now)
             {
                 continue;
             }
 
             hits.Add(ship.Id);
             ship.Health--;
-            shell.Owner.Hits++;
+            missile.Owner.Hits++;
             if (ship.Health <= 0)
             {
-                SinkShip(sea, ship, shell.Owner, now);
+                SinkShip(sea, ship, missile.Owner, now);
             }
         }
 
-        sea.Splashes.Add(new { shot = shell.Id, at = Point(shell.Target), hits });
+        sea.Splashes.Add(new { missile = missile.Id, at = Point(missile.Target), hits });
     }
 
     private void SinkShip(Sea sea, Ship ship, Player sinker, TimeSpan now)
     {
-        var owner = ship.Owner;
+        var captain = ship.Captain;
         sea.Ships.Remove(ship.Id);
-        owner.Ships.Remove(ship);
+        captain.Ship = null;
+        captain.SankAt = now;
         sinker.ShipsSunk++;
-        sea.Sinkings.Add(new { ship = ship.Id, owner = owner.UserId, ownerName = owner.Username, by = sinker.UserId, byName = sinker.Username });
-
-        if (owner.Ships.Count == 0)
+        sea.Sinkings.Add(new
         {
-            EndLife(owner, now, sunk: true);
+            ship = ship.Id,
+            captain = captain.UserId,
+            captainName = captain.Username,
+            shipClass = ship.Class.Name,
+            by = sinker.UserId,
+            byName = sinker.Username,
+        });
+
+        if (captain.Team.IsSunk)
+        {
+            EndTeam(captain.Team, now);
         }
     }
 
-    // A life ends when the last ship sinks or the player leaves.
-    private void EndLife(Player player, TimeSpan now, bool sunk)
+    // Takes one player out of their team: they left, closed the tab, or opened another tab.
+    private void RemovePlayer(Player player, TimeSpan now, bool sendResults)
     {
-        var sea = player.Sea;
-        foreach (var ship in player.Ships)
+        var team = player.Team;
+        var sea = team.Sea;
+        team.Crew.Remove(player.ShipClass.Id);
+        player.Connection.Player = null;
+        if (player.Ship is { } ship)
         {
             sea.Ships.Remove(ship.Id);
+            player.Ship = null;
+            player.SankAt = now;
         }
-        player.Ships.Clear();
-        sea.Players.Remove(player.UserId);
+
+        switch (team.State)
+        {
+            case TeamState.Forming:
+                if (team.Crew.Count == 0)
+                {
+                    sea.Teams.Remove(team);
+                }
+                SendSeaViewToWatchers(sea);
+                break;
+            case TeamState.AtSea:
+                sea.RosterChanged = true;
+                if (sendResults)
+                {
+                    player.Connection.Send(GameOverMessage(player, now, teamSunk: false));
+                }
+                SaveLife(player);
+                if (team.IsSunk)
+                {
+                    EndTeam(team, now);
+                }
+                break;
+        }
+    }
+
+    // The team's last ship is gone: everyone still on it gets their results.
+    private void EndTeam(Team team, TimeSpan now)
+    {
+        var sea = team.Sea;
+        sea.Teams.Remove(team);
         sea.RosterChanged = true;
-        if (player.Connection.Player == player)
+        foreach (var player in team.Crew.Values)
         {
             player.Connection.Player = null;
+            sea.Departures.Add((player.Connection, GameOverMessage(player, now, teamSunk: true)));
+            SaveLife(player);
         }
+    }
 
-        if (sunk)
+    private void SaveLife(Player player)
+    {
+        if (player.LaunchedAt is not null)
         {
-            var gameOver = Json(new
-            {
-                type = "gameover",
-                stats = new
-                {
-                    secondsAlive = (int)(now - player.JoinedGameTime).TotalSeconds,
-                    shotsFired = player.ShotsFired,
-                    hits = player.Hits,
-                    shipsSunk = player.ShipsSunk,
-                },
-            });
-            sea.Departures.Add((player.Connection, gameOver));
+            RunInBackground(() => geo.SaveLifeAsync(player, DateTime.UtcNow));
         }
-
-        RunInBackground(() => geo.SaveLifeAsync(player, DateTime.UtcNow));
     }
 
     // ---- Sending ----
 
-    // One message per sea per tick, serialized once and sent to everyone in that sea.
-    // Ships are compact arrays: [id, owner, lon, lat, heading, health, protected].
+    // One message per sea per tick, serialized once and sent to everyone at sea there.
+    // Ships are compact arrays:
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
     private void BroadcastState(Sea sea, TimeSpan now)
     {
-        if (sea.Players.Count == 0 && sea.Departures.Count == 0)
+        var recipients = sea.PlayersAtSea.Select(player => player.Connection).ToList();
+        if (recipients.Count == 0 && sea.Departures.Count == 0)
         {
             return;
         }
@@ -458,17 +589,24 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             ["ships"] = sea.Ships.Values.Select(ship => new object[]
             {
                 ship.Id,
-                ship.Owner.UserId,
-                Math.Round(ship.Position.Lon, 4),
-                Math.Round(ship.Position.Lat, 4),
-                (int)ship.Heading,
+                ship.Captain.UserId,
+                ship.Team.Id,
+                Array.IndexOf(Balance.Classes, ship.Class),
+                Math.Round(ship.Position.Lon, 5),
+                Math.Round(ship.Position.Lat, 5),
+                Math.Round(ship.Heading, 1),
+                ship.Throttle,
                 ship.Health,
                 ship.ProtectedUntil > now ? 1 : 0,
+                ship.Aground ? 1 : 0,
             }).ToArray(),
         };
         if (sea.RosterChanged)
         {
-            message["players"] = sea.Players.Values.ToDictionary(p => p.UserId.ToString(), p => p.Username);
+            var teams = sea.Teams.Where(team => team.State == TeamState.AtSea).ToList();
+            message["teams"] = teams.ToDictionary(team => team.Id.ToString(), team => new { name = team.Name, color = team.Color });
+            message["players"] = teams.SelectMany(team => team.Crew.Values)
+                .ToDictionary(player => player.UserId.ToString(), player => player.Username);
             sea.RosterChanged = false;
         }
         if (sea.NewShots.Count > 0)
@@ -485,15 +623,15 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         }
 
         var bytes = Json(message);
-        foreach (var player in sea.Players.Values)
+        foreach (var connection in recipients)
         {
-            player.Connection.Send(bytes);
+            connection.Send(bytes);
         }
         foreach (var (connection, gameOver) in sea.Departures)
         {
             connection.Send(bytes);
             connection.Send(gameOver);
-            connection.Send(LobbyMessage());
+            SendLobbyView(connection);
         }
 
         sea.NewShots.Clear();
@@ -502,34 +640,120 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         sea.Departures.Clear();
     }
 
-    private void SendLobbyToIdlePlayers()
+    // Players not at sea see either the list of seas or one sea's teams in port.
+    private void SendLobbyView(PlayerConnection connection)
     {
-        var lobby = LobbyMessage();
+        if (!IsCurrent(connection) || connection.Player is { Team.State: not TeamState.Forming })
+        {
+            return;
+        }
+        connection.Send(connection.Watching is { } sea ? SeaViewMessage(sea, connection) : SeasMessage());
+    }
+
+    private void SendSeaViewToWatchers(Sea sea)
+    {
         foreach (var connection in _connections.Values)
         {
-            if (connection.Player is null)
+            if (connection.Watching == sea)
             {
-                connection.Send(lobby);
+                SendLobbyView(connection);
             }
         }
     }
 
-    private byte[] LobbyMessage() => Json(new
+    private byte[] SeasMessage() => Json(new
     {
-        type = "lobby",
-        seas = _seas.Values.Select(sea => new { id = sea.Id, name = sea.Name, players = sea.Players.Count }),
+        type = "seas",
+        seas = _seas.Values.Select(sea => new
+        {
+            id = sea.Id,
+            name = sea.Name,
+            atSea = sea.Teams.Where(team => team.State != TeamState.Forming).Sum(team => team.Crew.Count),
+            inPort = sea.Teams.Where(team => team.State == TeamState.Forming).Sum(team => team.Crew.Count),
+        }),
     });
+
+    private static byte[] SeaViewMessage(Sea sea, PlayerConnection connection)
+    {
+        var now = GameClock.Now;
+        return Json(new
+        {
+            type = "sea",
+            sea = new { id = sea.Id, name = sea.Name },
+            myTeam = connection.Player?.Team.Id,
+            myShip = connection.Player?.ShipClass.Id,
+            atSea = sea.Teams.Where(team => team.State != TeamState.Forming).Sum(team => team.Crew.Count),
+            classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health, speed = c.SpeedFactor }),
+            teams = sea.Teams.Where(team => team.State == TeamState.Forming).Select(team => new
+            {
+                id = team.Id,
+                name = team.Name,
+                color = team.Color,
+                launchInMs = Math.Max(0, (team.LaunchAt - now).TotalMilliseconds),
+                crew = Balance.Classes.ToDictionary(c => c.Id, c => team.Crew.TryGetValue(c.Id, out var p) ? p.Username : null),
+            }),
+        });
+    }
+
+    private static byte[] LaunchedMessage(Player player)
+    {
+        var team = player.Team;
+        var sea = team.Sea;
+        return Json(new
+        {
+            type = "launched",
+            sea = new { id = sea.Id, name = sea.Name },
+            team = new { id = team.Id, name = team.Name, color = team.Color },
+            ship = player.Ship!.Id,
+            rules = new
+            {
+                seaSizeMeters = sea.SizeMeters,
+                gunRangeMeters = sea.GunRangeMeters,
+                splashRadiusMeters = sea.SplashRadiusMeters,
+                fullSpeedMetersPerSecond = sea.FullSpeedMetersPerSecond,
+                throttleLevels = Balance.ThrottleLevels,
+                reloadMs = Balance.Reload.TotalMilliseconds,
+                flightMs = Balance.MissileFlight.TotalMilliseconds,
+            },
+            classes = Balance.Classes.Select(c => new
+            {
+                id = c.Id,
+                name = c.Name,
+                health = c.Health,
+                speedFactor = c.SpeedFactor,
+                turnDegreesPerSecond = c.TurnDegreesPerSecond,
+            }),
+        });
+    }
+
+    private static byte[] GameOverMessage(Player player, TimeSpan now, bool teamSunk)
+    {
+        var team = player.Team;
+        var launched = player.LaunchedAt ?? now;
+        return Json(new
+        {
+            type = "gameover",
+            teamSunk,
+            team = team.Name,
+            shipClass = player.ShipClass.Name,
+            stats = new
+            {
+                secondsAfloat = (int)((player.SankAt ?? now) - launched).TotalSeconds,
+                shotsFired = player.ShotsFired,
+                hits = player.Hits,
+                shipsSunk = player.ShipsSunk,
+                teamShipsSunk = team.Crew.Values.Sum(p => p.ShipsSunk),
+                teamSecondsAtSea = (int)(now - (team.LaunchedAt ?? now)).TotalSeconds,
+            },
+        });
+    }
 
     // ---- Helpers ----
 
     private bool IsCurrent(PlayerConnection connection) =>
         _connections.TryGetValue(connection.UserId, out var current) && current == connection;
 
-    // The ship only if it belongs to this connection's player (from their JWT) and is still afloat.
-    private static Ship? OwnShip(PlayerConnection connection, int shipId) =>
-        connection.Player?.Ships.FirstOrDefault(ship => ship.Id == shipId);
-
-    private static double[] Point(GeoPoint point) => [Math.Round(point.Lon, 4), Math.Round(point.Lat, 4)];
+    private static double[] Point(GeoPoint point) => [Math.Round(point.Lon, 5), Math.Round(point.Lat, 5)];
 
     private static byte[] Json(object value) => JsonSerializer.SerializeToUtf8Bytes(value);
 

@@ -5,15 +5,19 @@ public class Sea(string id, string name, double sizeMeters)
 {
     public string Id { get; } = id;
     public string Name { get; } = name;
+    public double SizeMeters { get; } = sizeMeters;
 
-    public double SpeedMetersPerSecond => sizeMeters * Balance.SpeedPerSecond;
-    public double GunRangeMeters => sizeMeters * Balance.GunRange;
-    public double SplashRadiusMeters => sizeMeters * Balance.SplashRadius;
-    public double SpawnSpreadMeters => sizeMeters * Balance.SpawnSpread;
+    public double FullSpeedMetersPerSecond => SizeMeters * Balance.FullSpeedPerSecond;
+    public double GunRangeMeters => SizeMeters * Balance.GunRange;
+    public double SplashRadiusMeters => SizeMeters * Balance.SplashRadius;
 
-    public Dictionary<int, Player> Players { get; } = [];   // by user id
-    public Dictionary<int, Ship> Ships { get; } = [];       // by ship id
-    public List<Shell> Shells { get; } = [];
+    public List<Team> Teams { get; } = [];                  // in port and at sea
+    public Dictionary<int, Ship> Ships { get; } = [];       // afloat, by ship id
+    public List<Missile> Missiles { get; } = [];
+    public int NextTeamNumber { get; set; } = 1;
+
+    public IEnumerable<Player> PlayersAtSea =>
+        Teams.Where(team => team.State == TeamState.AtSea).SelectMany(team => team.Crew.Values);
 
     // What happened this tick. Sent with the next state message, then cleared.
     public bool RosterChanged { get; set; }
@@ -21,6 +25,6 @@ public class Sea(string id, string name, double sizeMeters)
     public List<object> Splashes { get; } = [];
     public List<object> Sinkings { get; } = [];
 
-    // Players whose last ship sank this tick: they get this tick's state, then their results.
+    // Players whose team was sunk this tick: they get this tick's state, then their results.
     public List<(PlayerConnection Connection, byte[] GameOver)> Departures { get; } = [];
 }

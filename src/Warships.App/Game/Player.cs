@@ -1,19 +1,24 @@
 namespace Warships.App.Game;
 
-// One "life": a player's fleet in a sea, from joining until the last ship sinks.
-public class Player(PlayerConnection connection, Sea sea)
+// One player's time on a team: from joining in port until the team is gone (or they leave).
+public class Player(PlayerConnection connection, Team team, ShipClass shipClass)
 {
     public PlayerConnection Connection { get; } = connection;
     public int UserId => Connection.UserId;
     public string Username => Connection.Username;
-    public Sea Sea { get; } = sea;
-    public List<Ship> Ships { get; } = [];
-    public DateTime JoinedAt { get; } = DateTime.UtcNow;          // saved with the stats
-    public TimeSpan JoinedGameTime { get; } = GameClock.Now;      // for measuring time afloat
+    public Team Team { get; } = team;
+    public ShipClass ShipClass { get; } = shipClass;
+
+    // Null in port and after sinking.
+    public Ship? Ship { get; set; }
+
+    public DateTime JoinedAt { get; } = DateTime.UtcNow;   // saved with the stats
+    public TimeSpan? LaunchedAt { get; set; }               // game time
+    public TimeSpan? SankAt { get; set; }
 
     public int ShotsFired { get; set; }
     public int Hits { get; set; }
     public int ShipsSunk { get; set; }
 }
 
-public record Shell(int Id, Player Owner, int ShipId, GeoPoint From, GeoPoint Target, TimeSpan LandsAt);
+public record Missile(int Id, Player Owner, GeoPoint From, GeoPoint Target, TimeSpan LandsAt);

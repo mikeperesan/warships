@@ -1,48 +1,56 @@
-import { MapView } from "./map-view.js";
+import { BridgeView } from "./bridge-view.js";
+import { Radar } from "./radar.js";
+import { Lobby } from "./lobby.js";
+import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor } from "./geo.js";
 
 // The server sends the game state 20 times a second. Ships glide between updates.
 const TICK_MS = 50;
+const THROTTLE_NAMES = ["STOP", "HALF", "FULL"];
 
+const $ = id => document.getElementById(id);
 const ui = {
-    home: document.getElementById("home"),
-    lobby: document.getElementById("lobby"),
-    seaList: document.getElementById("sea-list"),
-    game: document.getElementById("game"),
-    canvas: document.getElementById("map"),
-    seaName: document.getElementById("sea-name"),
-    seaPlayers: document.getElementById("sea-players"),
-    fireButton: document.getElementById("fire-button"),
-    zoomButton: document.getElementById("zoom-button"),
-    feed: document.getElementById("feed"),
-    fleet: document.getElementById("fleet"),
-    results: document.getElementById("results"),
-    stats: document.getElementById("stats"),
-    playAgain: document.getElementById("play-again"),
+    home: $("home"),
+    lobby: $("lobby"),
+    game: $("game"),
+    view: $("view"),
+    radar: $("radar"),
+    seaName: $("sea-name"),
+    teamName: $("team-name"),
+    banner: $("banner"),
+    feed: $("feed"),
+    lookAhead: $("look-ahead"),
+    heading: $("heading"),
+    speed: $("speed"),
+    rudderLeft: $("rudder-left"),
+    rudderRight: $("rudder-right"),
+    throttleButtons: [...document.querySelectorAll("[data-throttle]")],
+    target: $("target"),
+    reloadBar: $("reload-bar"),
+    fireButton: $("fire-button"),
+    hull: $("hull"),
+    rangeDown: $("range-down"),
+    rangeUp: $("range-up"),
+    rangeLabel: $("range-label"),
+    crew: $("crew"),
+    leaveButton: $("leave-button"),
+    results: $("results"),
+    resultsTitle: $("results-title"),
+    stats: $("stats"),
+    backToPort: $("back-to-port"),
 };
 
 let socket = null;
-let myId = null;            // my user id, from the server
-let sea = null;             // { id, name, rules } while playing
-let view = null;            // MapView for that sea
-let alive = false;          // false once my last ship sinks
-
-const ships = new Map();    // ship id -> latest known state
-let players = {};           // user id -> username, for everyone in my sea
-let fleet = [];             // my three ship ids, in order (keys 1-3)
-let fleetNumbers = new Map();
-let fleetButtons = [];
-let selectedId = null;
-let fireMode = false;
-let closeUp = true;
-let lastFocus = null;
-const readyAt = new Map();  // my ship id -> when its gun is reloaded (performance.now() time)
-let shells = [];            // shells in the air
-let splashes = [];          // recent splashes, for the ripple animation
-
-const seaButtons = new Map();
+let myId = null;
+let lobby = null;
+let battle = null;   // everything about the battle you're in, or null while in port
 const mapCache = new Map();
 
 export function startGame() {
+    lobby = new Lobby(ui.lobby, {
+        watch: sea => send({ type: "watch", sea }),
+        join: (sea, team, ship) => send({ type: "join", sea, team, ship }),
+        leave: () => send({ type: "leave" }),
+    });
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     socket = new WebSocket(`${scheme}://${location.host}/ws`);
     socket.addEventListener("message", event => handleMessage(JSON.parse(event.data)));
@@ -62,19 +70,24 @@ function handleMessage(message) {
         case "hello":
             myId = message.you;
             break;
-        case "lobby":
-            showLobby(message.seas);
+        case "seas":
+            lobby.showSeas(message.seas);
             break;
-        case "joined":
-            startPlaying(message);
+        case "sea":
+            lobby.showSea(message);
+            break;
+        case "launched":
+            startBattle(message);
             break;
         case "state":
             applyState(message);
             break;
         case "gameover":
-            alive = false;
-            // Let the last splash play out before showing the results.
-            setTimeout(() => showResults(message.stats), 1500);
+            if (battle) {
+                battle.over = true;
+                // Let the last splash play out before showing the results.
+                setTimeout(() => showResults(message), message.teamSunk ? 1500 : 0);
+            }
             break;
         case "replaced":
             showNotice("Warships is open in another tab, so this one stopped.");
@@ -82,47 +95,49 @@ function handleMessage(message) {
     }
 }
 
-// ---- Lobby ----
+// ---- Starting and leaving a battle ----
 
-function showLobby(seas) {
-    ui.lobby.hidden = false;
-    for (const option of seas) {
-        let button = seaButtons.get(option.id);
-        if (!button) {
-            button = document.createElement("button");
-            button.type = "button";
-            button.addEventListener("click", () => send({ type: "join", sea: option.id }));
-            seaButtons.set(option.id, button);
-            ui.seaList.append(button);
-        }
-        const count = `${option.players} ${option.players === 1 ? "player" : "players"}`;
-        button.textContent = `${option.name} · ${count}`;
-    }
-}
-
-async function startPlaying(message) {
-    sea = { id: message.sea.id, name: message.sea.name, rules: message.rules };
-    alive = true;
-    view = null;
-    ships.clear();
-    players = {};
-    shells = [];
-    splashes = [];
-    readyAt.clear();
-    fleet = message.ships;
-    fleetNumbers = new Map(fleet.map((id, index) => [id, index + 1]));
-    selectedId = fleet[0];
-    fireMode = false;
-    lastFocus = null;
-
-    buildFleetPanel();
-    updateButtons();
-    ui.seaName.textContent = sea.name;
+async function startBattle(message) {
+    leaveBattleView();
+    // Set up the battle right away so no state messages are missed while the map loads.
+    battle = {
+        sea: message.sea,
+        team: message.team,
+        myShipId: message.ship,
+        rules: message.rules,
+        classes: message.classes,
+        ships: new Map(),
+        players: {},
+        teams: {},
+        missiles: [],
+        splashes: [],
+        aim: null,
+        lookYaw: 0,
+        rangeIndex: 1,
+        rudder: 0,
+        reloadUntil: 0,
+        alive: true,
+        over: false,
+        lastViewShip: null,
+        projection: null,
+        view: null,
+        radar: null,
+    };
+    ui.seaName.textContent = message.sea.name;
+    ui.teamName.textContent = message.team.name;
     ui.results.hidden = true;
     ui.home.hidden = true;
     ui.game.hidden = false;
 
-    view = new MapView(ui.canvas, await loadMap(sea.id));
+    const current = battle;
+    const map = await loadMap(message.sea.id);
+    if (battle !== current) {
+        return;
+    }
+    battle.projection = new Projection(map.bbox);
+    battle.wholeSeaKm = 2 * Math.hypot(battle.projection.halfWidthKm, battle.projection.halfHeightKm);
+    battle.view = new BridgeView(ui.view, map, battle.projection, battle.rules);
+    battle.radar = new Radar(ui.radar, map, battle.projection);
 }
 
 async function loadMap(seaId) {
@@ -133,261 +148,423 @@ async function loadMap(seaId) {
     return mapCache.get(seaId);
 }
 
-function backToLobby() {
-    sea = null;
-    view = null;
-    ships.clear();
+function leaveBattleView() {
+    battle?.view?.dispose();
+    battle = null;
+}
+
+function backToPort() {
+    leaveBattleView();
     ui.game.hidden = true;
     ui.home.hidden = false;
+}
+
+function showResults(message) {
+    const s = message.stats;
+    const rows = [
+        ["Your ship", message.shipClass],
+        ["Time afloat", formatSeconds(s.secondsAfloat)],
+        ["Missiles fired", s.shotsFired],
+        ["Hits", s.hits],
+        ["Ships you sank", s.shipsSunk],
+        [`Ships ${message.team} sank`, s.teamShipsSunk],
+        [`${message.team} at sea`, formatSeconds(s.teamSecondsAtSea)],
+    ];
+    ui.resultsTitle.textContent = message.teamSunk ? `${message.team} was sunk` : "You left the battle";
+    ui.stats.replaceChildren(...rows.flatMap(([label, value]) => [element("dt", label), element("dd", String(value))]));
+    ui.results.hidden = false;
 }
 
 // ---- Updates from the server ----
 
 function applyState(message) {
+    if (!battle) {
+        return;
+    }
     const now = performance.now();
     if (message.players) {
-        players = message.players;
+        battle.players = message.players;
+    }
+    if (message.teams) {
+        battle.teams = message.teams;
     }
 
-    // Ships arrive as [id, owner, lon, lat, heading, health, protected].
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
     const present = new Set();
-    for (const [id, owner, lon, lat, heading, health, protectedFlag] of message.ships) {
+    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, aground] of message.ships) {
         present.add(id);
-        const ship = ships.get(id);
-        // Glide from wherever the ship is drawn right now to its new position.
-        const from = ship ? shipPosition(ship, now) : { lon, lat };
-        ships.set(id, {
-            id, owner, lon, lat, heading, health,
+        const previous = battle.ships.get(id);
+        const from = previous ? interpolate(previous, now) : { lon, lat, heading };
+        battle.ships.set(id, {
+            id, captain, team, classIndex, lon, lat, heading, throttle, health,
             protected: protectedFlag === 1,
+            aground: aground === 1,
             fromLon: from.lon,
             fromLat: from.lat,
+            fromHeading: from.heading,
             updatedAt: now,
         });
     }
-    for (const id of [...ships.keys()]) {
+    for (const id of [...battle.ships.keys()]) {
         if (!present.has(id)) {
-            ships.delete(id);
+            battle.ships.delete(id);
         }
+    }
+    if (battle.alive && !present.has(battle.myShipId)) {
+        battle.alive = false;
+        setRudder(0);
     }
 
     for (const shot of message.shots ?? []) {
-        shells.push({ id: shot.id, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
-        if (shot.owner === myId) {
-            readyAt.set(shot.ship, now + shot.reloadMs);
+        battle.missiles.push({ id: shot.id, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
+        if (shot.ship === battle.myShipId) {
+            battle.reloadUntil = now + shot.reloadMs;
         }
     }
-
     for (const splash of message.splashes ?? []) {
-        shells = shells.filter(shell => shell.id !== splash.shot);
-        splashes.push({ at: splash.at, time: now, hit: splash.hits.length > 0 });
-        for (const id of splash.hits) {
-            if (fleetNumbers.has(id)) {
-                showFeed(`Your ship ${fleetNumbers.get(id)} was hit!`);
-            }
+        battle.missiles = battle.missiles.filter(missile => missile.id !== splash.missile);
+        battle.splashes.push({ key: splash.missile, at: splash.at, time: now, hit: splash.hits.length > 0 });
+        if (splash.hits.includes(battle.myShipId)) {
+            showFeed("You've been hit!");
         }
     }
-
     for (const sinking of message.sunk ?? []) {
-        if (sinking.owner === myId) {
-            showFeed(`${sinking.byName} sank your ship ${fleetNumbers.get(sinking.ship)}.`);
+        if (sinking.captain === myId) {
+            showFeed(`${sinking.byName} sank your ${sinking.shipClass}.`);
         } else if (sinking.by === myId) {
-            showFeed(`You sank one of ${sinking.ownerName}'s ships!`);
+            showFeed(`You sank ${sinking.captainName}'s ${sinking.shipClass}!`);
         } else {
-            showFeed(`${sinking.byName} sank one of ${sinking.ownerName}'s ships.`);
+            showFeed(`${sinking.byName} sank ${sinking.captainName}'s ${sinking.shipClass}.`);
         }
     }
-
-    if (!ships.has(selectedId)) {
-        selectedId = fleet.find(id => ships.has(id)) ?? null;
-    }
-    const count = Object.keys(players).length;
-    ui.seaPlayers.textContent = `${count} ${count === 1 ? "player" : "players"}`;
 }
 
-function showResults(stats) {
-    const rows = [
-        ["Time afloat", `${Math.floor(stats.secondsAlive / 60)}m ${stats.secondsAlive % 60}s`],
-        ["Shots fired", stats.shotsFired],
-        ["Hits", stats.hits],
-        ["Ships you sank", stats.shipsSunk],
-    ];
-    ui.stats.replaceChildren(...rows.flatMap(([label, value]) => [element("dt", label), element("dd", String(value))]));
-    ui.results.hidden = false;
+function interpolate(ship, now) {
+    const t = Math.min(1, (now - ship.updatedAt) / TICK_MS);
+    return {
+        lon: ship.fromLon + (ship.lon - ship.fromLon) * t,
+        lat: ship.fromLat + (ship.lat - ship.fromLat) * t,
+        heading: lerpHeading(ship.fromHeading, ship.heading, t),
+    };
+}
+
+// ---- Drawing (every animation frame) ----
+
+function draw() {
+    requestAnimationFrame(draw);
+    if (!battle?.view || ui.game.hidden) {
+        return;
+    }
+    const now = performance.now();
+    const projection = battle.projection;
+
+    const ships = [...battle.ships.values()].map(ship => {
+        const at = interpolate(ship, now);
+        const friendly = ship.team === battle.team.id;
+        return {
+            ...ship,
+            ...projection.toKm(at.lon, at.lat),
+            pos: projection.toKm(at.lon, at.lat),
+            heading: at.heading,
+            friendly,
+            own: ship.id === battle.myShipId,
+            color: friendly ? FRIENDLY_COLOR : teamColor(battle.teams[ship.team]?.color ?? 0),
+            name: battle.players[ship.captain] ?? "?",
+            maxHealth: battle.classes[ship.classIndex].health,
+        };
+    });
+
+    // Look out from your own ship, or (after it sinks) from a teammate's.
+    const viewShip = ships.find(ship => ship.own)
+        ?? ships.filter(ship => ship.friendly).sort((a, b) => a.classIndex - b.classIndex)[0]
+        ?? battle.lastViewShip;
+    battle.lastViewShip = viewShip;
+
+    const missiles = battle.missiles.map(missile => {
+        const from = projection.toKm(missile.from[0], missile.from[1]);
+        const to = projection.toKm(missile.to[0], missile.to[1]);
+        const progress = Math.min(1, Math.max(0, (now - missile.firedAt) / (missile.landsAt - missile.firedAt)));
+        return {
+            id: missile.id, from, to, progress,
+            distance: distanceKm(from, to),
+            position: { x: from.x + (to.x - from.x) * progress, y: from.y + (to.y - from.y) * progress },
+        };
+    });
+    const splashes = battle.splashes.map(splash => ({ ...splash, at: projection.toKm(splash.at[0], splash.at[1]) }));
+
+    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim: battle.aim });
+    if (viewShip) {
+        battle.radar.render({
+            now,
+            center: viewShip.pos,
+            heading: viewShip.heading,
+            rangeKm: rangeOptions()[battle.rangeIndex],
+            labelRangeKm: battle.rules.gunRangeMeters / 1000 * 2,
+            ships,
+            missiles,
+            aim: battle.aim,
+            splashKm: battle.rules.splashRadiusMeters / 1000,
+        });
+    }
+
+    battle.missiles = battle.missiles.filter(missile => now < missile.landsAt + 500);
+    battle.splashes = battle.splashes.filter(splash => now - splash.time < 1000);
+    updatePanels(now, ships, viewShip);
+}
+
+// Radar ranges: half gun range, gun range, twice gun range, the whole sea.
+function rangeOptions() {
+    const gunKm = battle.rules.gunRangeMeters / 1000;
+    return [gunKm / 2, gunKm, gunKm * 2, battle.wholeSeaKm];
+}
+
+function updatePanels(now, ships, viewShip) {
+    const own = ships.find(ship => ship.own);
+    const gunKm = battle.rules.gunRangeMeters / 1000;
+
+    setText(ui.heading, viewShip ? `${String(Math.round(viewShip.heading) % 360).padStart(3, "0")}°` : "---");
+    setText(ui.speed, own ? THROTTLE_NAMES[own.throttle] : "—");
+    ui.throttleButtons.forEach(button => button.classList.toggle("active", own?.throttle === Number(button.dataset.throttle)));
+
+    if (battle.aim && own) {
+        const range = distanceKm(own.pos, battle.aim);
+        setText(ui.target, `${String(Math.round(bearing(own.pos, battle.aim))).padStart(3, "0")}° · ${Math.round(range)} km`);
+        ui.target.classList.toggle("warning", range > gunKm);
+    } else {
+        setText(ui.target, "Tap to aim");
+        ui.target.classList.remove("warning");
+    }
+
+    const reloadLeft = Math.max(0, battle.reloadUntil - now);
+    ui.reloadBar.style.width = `${100 - (reloadLeft / battle.rules.reloadMs) * 100}%`;
+    ui.fireButton.disabled = !own || reloadLeft > 0 || battle.over;
+    setText(ui.fireButton, reloadLeft > 0 ? `Reloading ${(reloadLeft / 1000).toFixed(1)} s` : "FIRE");
+
+    if (own) {
+        setText(ui.hull, "■".repeat(own.health) + "□".repeat(own.maxHealth - own.health));
+    } else {
+        setText(ui.hull, "Sunk");
+    }
+
+    const rangeKm = rangeOptions()[battle.rangeIndex];
+    setText(ui.rangeLabel, battle.rangeIndex === 3 ? "Whole sea" : `${Math.round(rangeKm)} km`);
+    ui.rangeDown.disabled = battle.rangeIndex === 0;
+    ui.rangeUp.disabled = battle.rangeIndex === 3;
+    ui.lookAhead.hidden = Math.abs(battle.lookYaw) < 1;
+
+    // Your team: each ship, its captain and how many hits it can still take.
+    const lines = battle.classes.map((shipClass, classIndex) => {
+        const ship = ships.find(s => s.friendly && s.classIndex === classIndex);
+        if (ship) {
+            const pips = "■".repeat(ship.health) + "□".repeat(ship.maxHealth - ship.health);
+            return `${shipClass.name}: ${ship.name} ${pips}${ship.own ? " (you)" : ""}`;
+        }
+        return `${shipClass.name}: —`;
+    });
+    const crewText = lines.join("\n");
+    if (ui.crew.dataset.text !== crewText) {
+        ui.crew.dataset.text = crewText;
+        ui.crew.replaceChildren(...lines.map(line => element("li", line)));
+    }
+
+    let banner = "";
+    if (battle.over) {
+        banner = "";
+    } else if (!own) {
+        banner = viewShip ? `Your ship sank. Watching ${viewShip.name}'s ${battle.classes[viewShip.classIndex].name}.` : "Your ship sank.";
+    } else if (own.aground) {
+        banner = "AGROUND: land or the edge of the sea is ahead. Turn away.";
+    } else if (own.protected) {
+        banner = "Spawn protection: you can't be hit until it ends or you fire.";
+    }
+    setText(ui.banner, banner);
+    ui.banner.hidden = banner === "";
+    ui.game.classList.toggle("sunk", !own);
 }
 
 // ---- Controls ----
 
 function setUpControls() {
-    ui.canvas.addEventListener("pointerdown", onPointerDown);
-    ui.canvas.addEventListener("contextmenu", event => event.preventDefault());
-    ui.fireButton.addEventListener("click", () => {
-        fireMode = !fireMode;
-        updateButtons();
+    // Steering: hold the rudder buttons, or A/D or the arrow keys.
+    for (const [button, direction] of [[ui.rudderLeft, -1], [ui.rudderRight, 1]]) {
+        button.addEventListener("pointerdown", event => {
+            event.preventDefault();
+            setRudder(direction);
+        });
+        for (const release of ["pointerup", "pointerleave", "pointercancel"]) {
+            button.addEventListener(release, () => {
+                if (battle?.rudder === direction) {
+                    setRudder(0);
+                }
+            });
+        }
+    }
+    for (const button of ui.throttleButtons) {
+        button.addEventListener("click", () => setThrottle(Number(button.dataset.throttle)));
+    }
+    ui.fireButton.addEventListener("click", fire);
+    ui.rangeDown.addEventListener("click", () => changeRange(-1));
+    ui.rangeUp.addEventListener("click", () => changeRange(1));
+    ui.lookAhead.addEventListener("click", () => {
+        if (battle) battle.lookYaw = 0;
     });
-    ui.zoomButton.addEventListener("click", () => {
-        closeUp = !closeUp;
-        updateButtons();
+    ui.leaveButton.addEventListener("click", () => send({ type: "leave" }));
+    ui.backToPort.addEventListener("click", backToPort);
+
+    setUpViewPointer();
+    ui.radar.addEventListener("pointerdown", event => {
+        if (!battle?.radar) return;
+        const rect = ui.radar.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        if (battle.radar.isInside(x, y)) {
+            battle.aim = battle.radar.toWorld(x, y);
+        }
     });
-    ui.playAgain.addEventListener("click", backToLobby);
+
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
 }
 
-function onPointerDown(event) {
-    if (!view || !alive) {
-        return;
-    }
-    const rect = ui.canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const point = view.toLonLat(x, y);
-
-    if (fireMode || event.button === 2) {
-        fireAt(point);
-        return;
-    }
-    const tapped = myShipNear(x, y);
-    if (tapped !== null) {
-        selectedId = tapped;
-        return;
-    }
-    if (selectedId !== null) {
-        send({ type: "move", ship: selectedId, to: [point.lon, point.lat] });
-    }
+// On the 3D view: a tap aims at that spot on the water. A drag looks around.
+function setUpViewPointer() {
+    let start = null;
+    ui.view.addEventListener("pointerdown", event => {
+        start = { x: event.clientX, y: event.clientY, yaw: battle?.lookYaw ?? 0, dragging: false };
+        ui.view.setPointerCapture(event.pointerId);
+    });
+    ui.view.addEventListener("pointermove", event => {
+        if (!start || !battle) return;
+        const dx = event.clientX - start.x;
+        if (Math.abs(dx) > 8) {
+            start.dragging = true;
+        }
+        if (start.dragging) {
+            battle.lookYaw = Math.max(-180, Math.min(180, start.yaw - dx * 0.3));
+        }
+    });
+    ui.view.addEventListener("pointerup", event => {
+        if (start && !start.dragging && battle?.view) {
+            const spot = battle.view.pickWater(event.clientX, event.clientY);
+            if (spot) {
+                battle.aim = spot;
+            }
+        }
+        start = null;
+    });
+    ui.view.addEventListener("pointercancel", () => (start = null));
 }
 
 function onKeyDown(event) {
-    if (!alive || ui.game.hidden) {
+    if (!battle || ui.game.hidden || event.repeat) {
+        return;
+    }
+    switch (event.key.toLowerCase()) {
+        case "a":
+        case "arrowleft":
+            setRudder(-1);
+            break;
+        case "d":
+        case "arrowright":
+            setRudder(1);
+            break;
+        case "w":
+        case "arrowup":
+            setThrottle(Math.min(battle.rules.throttleLevels, currentThrottle() + 1));
+            break;
+        case "s":
+        case "arrowdown":
+            setThrottle(Math.max(0, currentThrottle() - 1));
+            break;
+        case " ":
+        case "f":
+            fire();
+            break;
+        case "[":
+        case "-":
+            changeRange(-1);
+            break;
+        case "]":
+        case "=":
+        case "+":
+            changeRange(1);
+            break;
+        case "c":
+            battle.lookYaw = 0;
+            break;
+        default:
+            return;
+    }
+    event.preventDefault();
+}
+
+function onKeyUp(event) {
+    if (!battle) {
         return;
     }
     const key = event.key.toLowerCase();
-    if (key === "1" || key === "2" || key === "3") {
-        const id = fleet[Number(key) - 1];
-        if (ships.has(id)) {
-            selectedId = id;
-        }
-    } else if (key === "f") {
-        fireMode = !fireMode;
-        updateButtons();
-    } else if (key === "z") {
-        closeUp = !closeUp;
-        updateButtons();
+    if ((key === "a" || key === "arrowleft") && battle.rudder === -1) {
+        setRudder(0);
+    } else if ((key === "d" || key === "arrowright") && battle.rudder === 1) {
+        setRudder(0);
     }
 }
 
-// Fires from whichever reloaded ship is closest to the target.
-function fireAt(point) {
-    const now = performance.now();
-    const ready = fleet
-        .map(id => ships.get(id))
-        .filter(ship => ship && (readyAt.get(ship.id) ?? 0) <= now);
-    if (ready.length === 0) {
-        showFeed("All guns are reloading.");
+function setRudder(direction) {
+    if (!battle || battle.rudder === direction) {
         return;
     }
-    const shooter = ready.reduce((best, ship) =>
-        distanceMeters(ship, point) < distanceMeters(best, point) ? ship : best);
-    send({ type: "fire", ship: shooter.id, at: [point.lon, point.lat] });
-    // Assume it fired until the server's shot message says exactly when it reloads.
-    readyAt.set(shooter.id, now + sea.rules.reloadMs);
-}
-
-function myShipNear(x, y) {
-    let nearest = null;
-    let nearestDistance = 24;   // pixels: generous enough for fingers
-    for (const id of fleet) {
-        const ship = ships.get(id);
-        if (!ship) {
-            continue;
-        }
-        const position = shipPosition(ship, performance.now());
-        const screen = view.toScreen(position.lon, position.lat);
-        const distance = Math.hypot(screen.x - x, screen.y - y);
-        if (distance < nearestDistance) {
-            nearest = id;
-            nearestDistance = distance;
-        }
+    battle.rudder = direction;
+    ui.rudderLeft.classList.toggle("active", direction === -1);
+    ui.rudderRight.classList.toggle("active", direction === 1);
+    if (battle.alive) {
+        send({ type: "helm", rudder: direction });
     }
-    return nearest;
 }
 
-function updateButtons() {
-    ui.fireButton.textContent = `Fire mode: ${fireMode ? "on" : "off"}`;
-    ui.fireButton.classList.toggle("active", fireMode);
-    ui.zoomButton.textContent = closeUp ? "Whole sea" : "Close-up";
-    ui.canvas.classList.toggle("aiming", fireMode);
+function setThrottle(level) {
+    if (battle?.alive) {
+        send({ type: "throttle", level });
+    }
 }
 
-function buildFleetPanel() {
-    fleetButtons = fleet.map(id => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.addEventListener("click", () => {
-            if (ships.has(id)) {
-                selectedId = id;
-            }
-        });
-        return button;
-    });
-    ui.fleet.replaceChildren(...fleetButtons);
+// The throttle the server last confirmed for your ship.
+function currentThrottle() {
+    return battle?.ships.get(battle.myShipId)?.throttle ?? 0;
 }
 
-function updateFleetPanel(now) {
-    fleet.forEach((id, index) => {
-        const button = fleetButtons[index];
-        const ship = ships.get(id);
-        let text = `Ship ${index + 1}: sunk`;
-        if (ship) {
-            const health = "■".repeat(ship.health) + "□".repeat(Math.max(0, sea.rules.shipHealth - ship.health));
-            const wait = ((readyAt.get(id) ?? 0) - now) / 1000;
-            text = `Ship ${index + 1} ${health} ${wait > 0 ? `reloading ${wait.toFixed(1)}s` : "ready"}`;
-        }
-        if (button.textContent !== text) {
-            button.textContent = text;
-        }
-        button.disabled = !ship;
-        button.classList.toggle("selected", id === selectedId);
-    });
+function changeRange(step) {
+    if (battle) {
+        battle.rangeIndex = Math.max(0, Math.min(3, battle.rangeIndex + step));
+    }
 }
 
-// ---- Drawing ----
-
-function draw() {
-    requestAnimationFrame(draw);
-    if (!view || !sea || ui.game.hidden) {
+// Fires at the aim point, or straight ahead if you haven't aimed. The server limits the
+// shot to gun range and checks the reload, so this only decides where to aim.
+function fire() {
+    if (!battle?.alive || battle.over || !battle.projection) {
         return;
     }
     const now = performance.now();
-    const shipList = [...ships.values()].map(ship => ({ ...ship, pos: shipPosition(ship, now) }));
-    const selected = shipList.find(ship => ship.id === selectedId);
-    if (selected) {
-        lastFocus = selected.pos;
+    if (now < battle.reloadUntil) {
+        return;
     }
-
-    view.closeUp = closeUp;
-    view.render({
-        now,
-        ships: shipList,
-        myId,
-        selectedId: alive ? selectedId : null,
-        fleetNumbers,
-        players,
-        shells,
-        splashes,
-        rules: sea.rules,
-        focus: lastFocus,
-    });
-
-    shells = shells.filter(shell => now < shell.landsAt + 300);
-    splashes = splashes.filter(splash => now - splash.time < 1000);
-    updateFleetPanel(now);
-}
-
-function shipPosition(ship, now) {
-    const t = Math.min(1, (now - ship.updatedAt) / TICK_MS);
-    return {
-        lon: ship.fromLon + (ship.lon - ship.fromLon) * t,
-        lat: ship.fromLat + (ship.lat - ship.fromLat) * t,
-    };
+    const own = battle.ships.get(battle.myShipId);
+    if (!own) {
+        return;
+    }
+    let target = battle.aim;
+    if (!target) {
+        const at = interpolate(own, now);
+        const position = battle.projection.toKm(at.lon, at.lat);
+        const reach = (battle.rules.gunRangeMeters / 1000) * 0.7;
+        const heading = (at.heading * Math.PI) / 180;
+        target = { x: position.x + Math.sin(heading) * reach, y: position.y + Math.cos(heading) * reach };
+    }
+    const spot = battle.projection.toLonLat(target.x, target.y);
+    send({ type: "fire", at: [spot.lon, spot.lat] });
+    // Assume it fired. The server's shot message sets the exact reload time.
+    battle.reloadUntil = now + battle.rules.reloadMs;
 }
 
 // ---- Small helpers ----
@@ -401,28 +578,30 @@ function showFeed(text) {
     setTimeout(() => line.remove(), 5000);
 }
 
-// Messages that matter whether or not a game is on screen.
+// Messages that matter whether or not a battle is on screen.
 function showNotice(text) {
     if (ui.game.hidden) {
-        ui.seaList.replaceChildren(element("p", text));
-        seaButtons.clear();
+        ui.lobby.replaceChildren(element("p", text, "status"));
     } else {
         showFeed(text);
     }
 }
 
-function element(tag, text) {
-    const node = document.createElement(tag);
-    node.textContent = text;
-    return node;
+function setText(node, text) {
+    if (node.textContent !== text) {
+        node.textContent = text;
+    }
 }
 
-// Great-circle distance in meters between two { lon, lat } points.
-function distanceMeters(a, b) {
-    const radians = Math.PI / 180;
-    const dLat = (b.lat - a.lat) * radians;
-    const dLon = (b.lon - a.lon) * radians;
-    const h = Math.sin(dLat / 2) ** 2
-        + Math.cos(a.lat * radians) * Math.cos(b.lat * radians) * Math.sin(dLon / 2) ** 2;
-    return 2 * 6_371_000 * Math.asin(Math.min(1, Math.sqrt(h)));
+function formatSeconds(seconds) {
+    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function element(tag, text, className) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (className) {
+        node.className = className;
+    }
+    return node;
 }

@@ -12,8 +12,8 @@ public class PlayerConnection(WebSocket socket, int userId, string username)
     public string Username { get; } = username;
 
     // Changed only by the game loop.
-    public Player? Player { get; set; }
-    public bool Joining { get; set; }
+    public Player? Player { get; set; }    // set from joining a team until the team is gone
+    public Sea? Watching { get; set; }     // the sea whose teams this player is looking at
 
     // A slow browser loses its oldest queued messages instead of slowing everyone down.
     private readonly Channel<byte[]> _outbox = Channel.CreateBounded<byte[]>(

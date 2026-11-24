@@ -70,6 +70,19 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # Practice bots, to play with and against (see tools/bots). Plain `docker compose up`
+  # leaves them out. To include them:
+  #   docker compose --profile bots up --build
+  bots:
+    build: ./tools/bots
+    profiles: ["bots"]
+    environment:
+      BOT_SEA: ${BOT_SEA:-north}
+      BOT_TEAMS: ${BOT_TEAMS:-2}
+    depends_on:
+      - nginx
+    restart: unless-stopped
+
 # Named volumes survive `docker compose down` and restarts, so accounts, keys and
 # logins persist. `docker compose down -v` deletes them.
 volumes:

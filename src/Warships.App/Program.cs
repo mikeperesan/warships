@@ -129,9 +129,9 @@ app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
     droppedMessages = PlayerConnection.DroppedMessages,
     postgis = new
     {
+        waterChecksEveryTick = geo.WaterChecks.Snapshot(),
         positionWritesEveryTick = geo.PositionWrites.Snapshot(),
         splashQueries = geo.SplashQueries.Snapshot(),
-        routeQueries = geo.RouteQueries.Snapshot(),
         spawnQueries = geo.SpawnQueries.Snapshot(),
     },
 }));

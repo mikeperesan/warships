@@ -1,6 +1,6 @@
 # Warships
 
-A real-time multiplayer naval game for CSE312. Each player commands three ships in a real-world sea and battles everyone else in that sea. The coastlines are real, and so is the distance a shell flies.
+A real-time multiplayer naval game for CSE312. Teams of three captains, one per ship, sail into a real-world sea and fight every other team there. You see the battle from your ship's bridge in 3D and track everyone on radar. The coastlines are real, and so is the distance a missile flies.
 
 **Deployed app:** https://YOUR-DOMAIN (TODO: replace once deployed)
 
@@ -16,6 +16,22 @@ Then open http://localhost:8080. No other setup is needed.
 
 http://localhost:8080/health reports whether the app can reach the database. http://localhost:8080/api/stats shows the number of players and how fast the game loop and PostGIS queries are running.
 
+### Practicing against bots
+
+To play without other people, start the app with the optional practice bots:
+
+```bash
+docker compose --profile bots up --build
+```
+
+- **Enemies:** two all-bot teams sail the North Sea. They hunt the nearest enemy, circle to dodge, and aim ahead of moving ships, with some deliberate inaccuracy. When a bot team sinks, it forms again.
+- **Teammates:** pick the North Sea and start or join a team. Two bots take the empty ships, so you set sail right away.
+- **Settings:** choose the sea and the number of enemy teams with `BOT_SEA` (`med`, `caribbean`, `north` or `scs`) and `BOT_TEAMS`, for example `BOT_SEA=med BOT_TEAMS=3 docker compose --profile bots up --build`.
+- **Accounts:** bots register like players, with fresh accounts each run, named like `nelson_bot417`.
+- **Stopping:** `docker compose --profile bots down`.
+
+Plain `docker compose up` doesn't start the bots.
+
 ## Project layout
 
 | Path | What it is |
@@ -26,28 +42,38 @@ http://localhost:8080/health reports whether the app can reach the database. htt
 | `db/` | The database image: Postgres 17 plus the PostGIS extension |
 | `src/Warships.Auth/` | The auth server (ASP.NET Core Razor Pages): `/register`, `/login`, `/logout` |
 | `src/Warships.App/` | The app (ASP.NET Core) |
-| `src/Warships.App/Game/` | The game server: seas, ships, shells, and the 20-per-second game loop |
+| `src/Warships.App/Game/` | The game server: seas, teams, ships, missiles, and the 20-per-second game loop. Tuning is in `Balance.cs` |
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
 | `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
-| `src/Warships.App/wwwroot/` | The browser side: `index.html`, `js/game.js` (networking, controls), `js/map-view.js` (drawing) |
+| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `bridge-view.js` (3D view), `radar.js` |
+| `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
 | `tools/geodata/prepare.sql` | How the map data was made from Natural Earth |
+| `tools/bots/` | Optional practice bots that play over the same WebSocket as a browser |
 
 ## How to play (Objective 3)
 
-1. Log in, then pick one of four seas: the Mediterranean, the Caribbean, the North Sea or the South China Sea. The list shows how many people are in each. Your fleet stays in that sea until all three ships sink.
-2. Tap one of your ships (yellow) to select it, then tap the water to sail there. Ships sail in straight lines and stop at the coast, so steer around land with a few taps.
-3. To shoot, turn on **Fire mode** and tap a target. On a computer you can also right-click, or press F. Your closest reloaded ship fires. Each ship reloads for 4 seconds.
-4. Shells take 1.5 seconds to land, and everyone sees the red circle where each one will land. Every ship inside the circle when it lands takes a hit, so aim ahead of moving ships and keep your own moving. Two hits sink a ship. Your shells never hurt your own ships.
-5. New fleets can't be hit for 5 seconds, or until they fire. When your last ship sinks you see your stats and can pick a sea again.
-
-Keys: 1, 2 and 3 select a ship. Z switches between the close-up view and the whole sea.
+1. Log in and pick one of four seas: the Mediterranean, the Caribbean, the North Sea or the South China Sea.
+2. Join a team in port, or start one. A team has three ships with one captain each, and you pick which:
+   - **Battleship:** slow, takes 3 hits.
+   - **Destroyer:** medium speed, takes 2 hits.
+   - **Patrol boat:** fast, takes 1 hit.
+3. The team sets sail as soon as all three ships have captains, or 60 seconds after its first captain joined. Ships start at random spots, away from other teams.
+4. You're on your ship's bridge, looking out over the bow.
+   - **Steer:** hold **Port** or **Starboard**, or A/D or the arrow keys.
+   - **Speed:** **Stop**, **Half** or **Full**, or W/S.
+   - **Look around:** drag the view. C looks ahead again.
+   - Land and the edge of the sea stop your ship. Turn away if you run aground.
+5. **Aim and fire:** tap the sea or the radar to aim, then press **Fire** (or Space). Missiles take 1.5 seconds to land, and every ship within the red circle where one lands takes a hit. Everyone sees that circle, so keep moving, and aim ahead of moving ships. Each ship reloads for 4 seconds. Teammates can't hurt each other.
+6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land. Change its range with − and +, up to the whole sea.
+7. **After sinking:** if your ship sinks, you watch from a teammate's bridge until your whole team is sunk. Then you see your results and go back to port.
 
 How it works:
 
-- The server runs the game and sends every player in a sea the positions of all ships 20 times a second over a WebSocket (`/ws`). Browsers only send commands ("move this ship there", "fire there"). The server checks each one: the ship must belong to the sender, the gun must be reloaded, and the target is limited to the gun's range.
-- The WebSocket only accepts logged-in users. The app checks the JWT in the `auth_token` cookie during the handshake, and also checks the `Origin` header, so other websites can't open a connection with your cookie. Every action uses the username from the JWT, never anything the browser sends.
-- Each account can have one game open at a time. Opening a second tab ends the first.
-- Speeds and ranges scale with each sea's size, so a game in the small North Sea plays at the same pace as one in the large South China Sea.
+- **Server and messages:** the server runs the game and sends everyone at sea in a sea the state of every ship 20 times a second over a WebSocket (`/ws`). Browsers only send commands: rudder, throttle, fire at a spot, and join or leave a team. Commands never name a ship. They always go to the sender's own ship. The server checks the reload and limits shots to gun range.
+- **Who can connect:** the WebSocket only accepts logged-in users. The app checks the JWT in the `auth_token` cookie during the handshake, and also checks the `Origin` header, so other websites can't open a connection with your cookie. Every action uses the user id and username from the JWT.
+- **One game per account:** opening a second tab ends the first.
+- **Fair pace in any sea:** speeds and ranges scale with each sea's size, so the small North Sea plays at the same pace as the large South China Sea.
+- **3D scale:** the view is drawn with three.js, in kilometers. Ships are drawn much bigger than real ships so you can spot them tens of kilometers away, and name tags keep the same size at any distance.
 
 ## How accounts work
 
@@ -94,19 +120,19 @@ Notes:
 What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 
 - **Real coastlines.** On startup the app loads each sea's water and the land around it into PostGIS from `GeoData/`. We made those files from [Natural Earth](https://www.naturalearthdata.com/) (public domain) with PostGIS too (`tools/geodata/prepare.sql`). That script joins the named parts of each sea, clips and simplifies the coastlines, and subtracts land from the sea, keeping only the largest connected body of water.
-- **Where a ship can sail** (every move order). The route is a straight line. `ST_Intersection` cuts it with the sea's water polygon, and `ST_LineLocatePoint` finds the first piece, the one that starts at the ship. Its end is where the ship meets land or the edge of the sea, so ships stop at the coast and can't leave their sea.
-- **Who a shell hits** (every time one lands). The game loop writes every ship's position to the `ship_positions` table on every tick, 20 times a second, in one batched statement. A shell landing runs `ST_DWithin` on `geography` values to find every ship within the splash radius, measured in real meters on the curved Earth. A GiST spatial index makes this an index lookup instead of checking every ship.
-- **Where new fleets start.** `ST_GeneratePoints` picks 25 random spots on the water, and the game keeps the one farthest from every ship already there (`ST_Distance` on `geography`). The fleet is scattered around that spot, keeping only spots on water. To test "on water" quickly, each sea is cut into small pieces with `ST_Subdivide` and indexed, so the check only looks at the one or two pieces nearby.
+- **Keeping ships on the water** (every tick, 20 times a second). Before moving any ship, the game loop asks PostGIS, in one query for all moving ships, whether each ship's next position is still on its sea's water. A ship whose next step would hit land or cross the sea's edge stays put and is marked aground. Each sea's water is cut into small pieces (at most 128 points each) with `ST_Subdivide` and indexed with GiST, so `ST_Covers` only tests the one or two pieces under each ship instead of a polygon with thousands of points.
+- **Who a missile hits** (every time one lands). The game loop also writes every ship's position to the `ship_positions` table on every tick, in one batched statement. A landing missile runs `ST_DWithin` on `geography` values to find every ship within the splash radius, measured in real meters on the curved Earth. A GiST spatial index makes this an index lookup instead of checking every ship.
+- **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those.
 - **Fair rules on any sea.** Each sea's size (the square root of `ST_Area` of its water, in square meters) scales ship speed, gun range and splash radius.
 
-**Evidence:** `/api/stats` reports live timings for each kind of query. In a test with 40 simulated players fighting in the Mediterranean:
+**Evidence:** `/api/stats` reports live timings for each kind of query. In a test with 42 simulated captains (14 teams) fighting in the Mediterranean:
 
 | | Average |
 | --- | --- |
-| Whole game tick (budget: 50 ms) | 1.7 ms |
-| Writing every ship's position (each tick) | 1.7 ms |
-| Splash query (each landing shell) | 1.1 ms |
-| Route query (each move order) | 4.3 ms |
-| Spawn query (each new fleet) | about 200 ms |
+| Whole game tick (budget: 50 ms) | 2.9 ms |
+| Water check for every moving ship (each tick) | 1.9 ms |
+| Writing every ship's position (each tick) | 1.1 ms |
+| Splash query (each landing missile) | 0.4 ms |
+| Spawn query (each team launch) | 16 ms |
 
-The server dropped no messages. Every ship checked was on water, and ships sent straight at land stopped within 500 m of the coast.
+The server dropped no messages. Ships sailed at land ran aground on the water, and every ship checked in `ship_positions` was on water.

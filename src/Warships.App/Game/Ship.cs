@@ -1,49 +1,33 @@
 namespace Warships.App.Game;
 
-public class Ship(int id, Player owner, GeoPoint position)
+public class Ship(int id, Player captain, GeoPoint position, double heading)
 {
     public int Id { get; } = id;
-    public Player Owner { get; } = owner;
-    public GeoPoint Position { get; private set; } = position;
-    public double Heading { get; private set; }
-    public int Health { get; set; } = Balance.ShipHealth;
+    public Player Captain { get; } = captain;
+    public ShipClass Class => Captain.ShipClass;
+    public Team Team => Captain.Team;
+    public Sea Sea => Captain.Team.Sea;
+
+    public GeoPoint Position { get; set; } = position;
+    public double Heading { get; private set; } = heading;   // degrees: 0 = north, 90 = east
+    public int Rudder { get; set; }                          // -1 = turning left, 0 = straight, 1 = right
+    public int Throttle { get; set; }                        // 0 = stop up to Balance.ThrottleLevels = full
+    public bool Aground { get; set; }                        // land or the sea's edge is dead ahead
+
+    public int Health { get; set; } = captain.ShipClass.Health;
     public TimeSpan ReadyToFireAt { get; set; }    // game time (GameClock)
     public TimeSpan ProtectedUntil { get; set; }
 
-    // Counts move orders, so a slow route check can't override a newer order.
-    public int LatestRouteRequest { get; set; }
-
-    // The ship sails a straight line at constant speed.
-    private GeoPoint _routeStart;
-    private GeoPoint _routeEnd;
-    private double _routeLength;
-    private double _routeTravelled;
-
-    public void SailTo(GeoPoint destination)
+    public void Turn(double seconds)
     {
-        _routeStart = Position;
-        _routeEnd = destination;
-        _routeLength = GeoMath.Distance(Position, destination);
-        _routeTravelled = 0;
-        if (_routeLength > 1)
-        {
-            Heading = GeoMath.Heading(Position, destination);
-        }
+        Heading = (Heading + Rudder * Class.TurnDegreesPerSecond * seconds + 360) % 360;
     }
 
-    public void Stop()
+    // Where the ship would be after `seconds` at its current heading and throttle.
+    // The game loop asks PostGIS whether that spot is on water before moving it there.
+    public GeoPoint NextPosition(double fullSpeedMetersPerSecond, double seconds)
     {
-        _routeLength = 0;
-        _routeTravelled = 0;
-    }
-
-    public void Advance(double meters)
-    {
-        if (_routeTravelled >= _routeLength)
-        {
-            return;
-        }
-        _routeTravelled = Math.Min(_routeLength, _routeTravelled + meters);
-        Position = GeoMath.Lerp(_routeStart, _routeEnd, _routeTravelled / _routeLength);
+        var speed = fullSpeedMetersPerSecond * Class.SpeedFactor * Throttle / Balance.ThrottleLevels;
+        return GeoMath.Move(Position, Heading, speed * seconds);
     }
 }

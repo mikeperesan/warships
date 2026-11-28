@@ -967,6 +967,54 @@ form.chat-form {
     }
 }
 
+/* ---- Ship abilities (E, or the ability button) ---- */
+
+button.ability {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    background: #26375f;
+    border-color: #6f8fe0;
+    font-weight: 600;
+}
+
+button.ability:hover:not(:disabled) {
+    background: #2f4475;
+}
+
+/* A heavy shell is armed: the next shot is the big one. */
+button.ability.armed {
+    background: #7a5c10;
+    border-color: #ffd666;
+    box-shadow: 0 0 12px rgba(255, 214, 102, 0.5);
+}
+
+.ability-state {
+    font-weight: 400;
+    opacity: 0.85;
+    font-variant-numeric: tabular-nums;
+}
+
+button.ability kbd {
+    padding: 0 0.3rem;
+    border: 1px solid currentColor;
+    border-radius: 3px;
+    font: 0.7rem ui-monospace, monospace;
+    opacity: 0.7;
+}
+
+@media (pointer: coarse) {
+    button.ability kbd {
+        display: none;   /* no keyboard on a phone */
+    }
+}
+
+.ability-meter > div {
+    background: #6f8fe0;   /* ready again when full */
+}
+
 /* ---- Phones: touch details ---- */
 
 /* Tapping buttons quickly (Stop, Half, Full...) never zooms the page. */

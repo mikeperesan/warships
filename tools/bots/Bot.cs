@@ -32,6 +32,10 @@ public class Bot
     private double _hardTurnUntil;
     private double _wanderHeading = Random.Shared.Next(360);
     private double _nextWanderChange;
+    private string? _shipClass;           // battleship, destroyer or patrol
+    private double _abilityCooldown;      // seconds
+    private double _nextAbilitySeconds;
+    private (double Lon, double Lat, double Seconds)? _lastSeenEnemy;   // radar is limited: remember where
     private readonly int _circleSide = Random.Shared.Next(2) == 0 ? -1 : 1;
 
     private Bot(string username) => Username = username;
@@ -128,10 +132,26 @@ public class Bot
         var target = enemies.OrderBy(enemy => Distance(me, enemy)).FirstOrDefault();
         var distance = target is null ? double.MaxValue : Distance(me, target);
 
-        // Where to go: wander until there's an enemy, close in until in range, then circle
-        // the target side-on so incoming missiles are more likely to miss.
+        // Radar only shows enemies within the team's range, so remember where one was last seen.
+        if (target is not null)
+        {
+            _lastSeenEnemy = (target.Lon, target.Lat, now);
+        }
+
+        // Where to go: wander until there's an enemy (heading for the last one seen, for up to
+        // half a minute), close in until in range, then circle the target side-on so incoming
+        // missiles are more likely to miss.
         double wanted;
-        if (target is null)
+        if (target is null && _lastSeenEnemy is { } last && now - last.Seconds < 30)
+        {
+            wanted = Bearing(me, last.Lon, last.Lat);
+            var gone = new ShipView(0, 0, last.Lon, last.Lat, 0, false, 0, 0);
+            if (Distance(me, gone) < range * 0.3)
+            {
+                _lastSeenEnemy = null;   // nobody here any more
+            }
+        }
+        else if (target is null)
         {
             if (now > _nextWanderChange)
             {
@@ -165,6 +185,41 @@ public class Bot
         {
             _throttle = 2;
             await SendAsync(new { type = "throttle", level = 2 });
+        }
+
+        // Abilities: a torpedo where the enemy is heading, a heavy shell at an enemy just out
+        // of normal range, or smoke when an enemy gets close to a fragile patrol boat.
+        if (target is not null && now > _nextAbilitySeconds)
+        {
+            var used = false;
+            switch (_shipClass)
+            {
+                case "destroyer" when distance < Rules["torpedoRangeMeters"]!.GetValue<double>() * 0.8:
+                    var run = distance / Rules["torpedoSpeedMetersPerSecond"]!.GetValue<double>();
+                    await SendAsync(new { type = "ability", at = new[] { target.Lon + target.LonPerSecond * run, target.Lat + target.LatPerSecond * run } });
+                    used = true;
+                    break;
+                case "battleship" when distance > range && distance < Rules["heavyShellRangeMeters"]!.GetValue<double>() && now > _nextShotSeconds:
+                    var flightTime = Rules["flightMs"]!.GetValue<double>() / 1000;
+                    await SendAsync(new
+                    {
+                        type = "fire",
+                        heavy = true,
+                        at = new[] { target.Lon + target.LonPerSecond * flightTime, target.Lat + target.LatPerSecond * flightTime },
+                    });
+                    _nextShotSeconds = now + Rules["reloadMs"]!.GetValue<double>() / 1000 + 0.5;
+                    used = true;
+                    break;
+                case "patrol" when distance < range * 0.8:
+                    await SendAsync(new { type = "ability" });
+                    _nextShotSeconds = Math.Max(_nextShotSeconds, now + 4);   // stay hidden a while
+                    used = true;
+                    break;
+            }
+            if (used)
+            {
+                _nextAbilitySeconds = now + _abilityCooldown + Random.Shared.NextDouble() * 3;
+            }
         }
 
         // Fire: aim where the target will be when the missile lands, plus some error.
@@ -225,6 +280,11 @@ public class Bot
                     TeamInPort = null;
                     ShipId = message["ship"]!.GetValue<int>();
                     Rules = message["rules"]!.AsObject();
+                    _shipClass = message["shipClass"]?.ToString();
+                    _abilityCooldown = (message["classes"]?.AsArray()
+                        .FirstOrDefault(c => c?["id"]?.ToString() == _shipClass)?["abilityCooldownMs"]?.GetValue<double>() ?? 20000) / 1000;
+                    _nextAbilitySeconds = 0;
+                    _lastSeenEnemy = null;
                     _rudder = 99;
                     _throttle = -1;
                     break;

@@ -14,6 +14,8 @@ public class GeoStore(NpgsqlDataSource db)
     public QueryTimer PositionWrites { get; } = new();
     public QueryTimer SplashQueries { get; } = new();
     public QueryTimer SpawnQueries { get; } = new();
+    public QueryTimer RadarChecks { get; } = new();
+    public QueryTimer TorpedoChecks { get; } = new();
 
     private readonly ConcurrentDictionary<string, string> _mapCache = new();
 
@@ -71,6 +73,10 @@ public class GeoStore(NpgsqlDataSource db)
                 pos     GEOGRAPHY(Point, 4326) NOT NULL
             );
             CREATE INDEX IF NOT EXISTS ship_positions_pos_idx ON ship_positions USING GIST (pos);
+            -- For radar: whose ship it is, how far it sees, and whether smoke hides it.
+            ALTER TABLE ship_positions ADD COLUMN IF NOT EXISTS team_id INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE ship_positions ADD COLUMN IF NOT EXISTS radar_m DOUBLE PRECISION NOT NULL DEFAULT 0;
+            ALTER TABLE ship_positions ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT false;
 
             -- One row per player per game, for stats.
             CREATE TABLE IF NOT EXISTS lives (
@@ -259,18 +265,24 @@ public class GeoStore(NpgsqlDataSource db)
 
     // Records where every ship is. Two statements in one round trip: drop ships that are
     // gone, then insert or update the rest. ship_positions has a spatial (GiST) index.
-    public Task WritePositionsAsync(IReadOnlyList<Ship> ships) => PositionWrites.Time(async () =>
+    public Task WritePositionsAsync(IReadOnlyList<Ship> ships, TimeSpan now) => PositionWrites.Time(async () =>
     {
         var ids = new int[ships.Count];
         var seaIds = new string[ships.Count];
         var lons = new double[ships.Count];
         var lats = new double[ships.Count];
+        var teamIds = new int[ships.Count];
+        var radars = new double[ships.Count];
+        var hidden = new bool[ships.Count];
         for (var i = 0; i < ships.Count; i++)
         {
             ids[i] = ships[i].Id;
             seaIds[i] = ships[i].Sea.Id;
             lons[i] = ships[i].Position.Lon;
             lats[i] = ships[i].Position.Lat;
+            teamIds[i] = ships[i].Team.Id;
+            radars[i] = ships[i].RadarMeters;
+            hidden[i] = ships[i].SmokeUntil > now;
         }
 
         await using var batch = (await LoopConnectionAsync()).CreateBatch();
@@ -280,19 +292,79 @@ public class GeoStore(NpgsqlDataSource db)
             Parameters = { new() { Value = ids } },
         });
         batch.BatchCommands.Add(new NpgsqlBatchCommand("""
-            INSERT INTO ship_positions (ship_id, sea_id, pos)
-            SELECT id, sea, ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography
-            FROM unnest($1::integer[], $2::text[], $3::float8[], $4::float8[]) AS t (id, sea, lon, lat)
-            ON CONFLICT (ship_id) DO UPDATE SET pos = EXCLUDED.pos, sea_id = EXCLUDED.sea_id
+            INSERT INTO ship_positions (ship_id, sea_id, pos, team_id, radar_m, hidden)
+            SELECT id, sea, ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography, team, radar, hide
+            FROM unnest($1::integer[], $2::text[], $3::float8[], $4::float8[], $5::integer[], $6::float8[], $7::boolean[])
+                AS t (id, sea, lon, lat, team, radar, hide)
+            ON CONFLICT (ship_id) DO UPDATE SET pos = EXCLUDED.pos, sea_id = EXCLUDED.sea_id, team_id = EXCLUDED.team_id,
+                radar_m = EXCLUDED.radar_m, hidden = EXCLUDED.hidden
             """)
         {
-            Parameters = { new() { Value = ids }, new() { Value = seaIds }, new() { Value = lons }, new() { Value = lats } },
+            Parameters =
+            {
+                new() { Value = ids }, new() { Value = seaIds }, new() { Value = lons }, new() { Value = lats },
+                new() { Value = teamIds }, new() { Value = radars }, new() { Value = hidden },
+            },
         });
         await batch.ExecuteNonQueryAsync();
     });
 
     // Every ship within `meters` of a point, measured on the Earth's surface.
     // ST_DWithin on geography uses the GiST index, so this stays fast with many ships.
+    // Radar, every tick when limited radar is on: which enemy ships each team can see. A team sees a ship when it is
+    // within the radar range of any of the team's own ships, measured in real meters on the
+    // curved Earth (geography). Ships hidden by smoke are left out. The GiST index on
+    // ship_positions.pos turns each ship's "who is near me?" into an index lookup.
+    public Task<List<(int TeamId, int ShipId)>> VisibleShipsAsync() => RadarChecks.Time(async () =>
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT observer.team_id, target.ship_id
+            FROM ship_positions observer
+            JOIN ship_positions target
+              ON target.sea_id = observer.sea_id
+             AND target.team_id <> observer.team_id
+             AND NOT target.hidden
+             AND ST_DWithin(observer.pos, target.pos, observer.radar_m)
+            """, await LoopConnectionAsync());
+        var pairs = new List<(int, int)>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            pairs.Add((reader.GetInt32(0), reader.GetInt32(1)));
+        }
+        return pairs;
+    });
+
+    // Torpedoes, every tick while any are running: the enemy ships within hit range of each
+    // one, nearest first. One query for all torpedoes in all seas.
+    public Task<List<(int TorpedoId, int ShipId)>> TorpedoHitsAsync(
+        IReadOnlyList<(int TorpedoId, string SeaId, int TeamId, GeoPoint Spot, double Meters)> torpedoes) => TorpedoChecks.Time(async () =>
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT t.id, sp.ship_id
+            FROM unnest($1::integer[], $2::text[], $3::integer[], $4::float8[], $5::float8[], $6::float8[])
+                AS t (id, sea, team, lon, lat, meters)
+            JOIN ship_positions sp
+              ON sp.sea_id = t.sea
+             AND sp.team_id <> t.team
+             AND ST_DWithin(sp.pos, ST_SetSRID(ST_MakePoint(t.lon, t.lat), 4326)::geography, t.meters)
+            ORDER BY t.id, ST_Distance(sp.pos, ST_SetSRID(ST_MakePoint(t.lon, t.lat), 4326)::geography)
+            """, await LoopConnectionAsync());
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.TorpedoId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.SeaId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.TeamId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.Spot.Lon).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.Spot.Lat).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = torpedoes.Select(t => t.Meters).ToArray() });
+        var hits = new List<(int, int)>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            hits.Add((reader.GetInt32(0), reader.GetInt32(1)));
+        }
+        return hits;
+    });
+
     public Task<List<int>> ShipsWithinAsync(string seaId, GeoPoint point, double meters) => SplashQueries.Time(async () =>
     {
         await using var command = new NpgsqlCommand("""

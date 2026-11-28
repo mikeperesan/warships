@@ -10,10 +10,13 @@ public class Sea(string id, string name, double sizeMeters)
     public double FullSpeedMetersPerSecond => SizeMeters * Balance.FullSpeedPerSecond;
     public double GunRangeMeters => SizeMeters * Balance.GunRange;
     public double SplashRadiusMeters => SizeMeters * Balance.SplashRadius;
+    public double TorpedoSpeedMetersPerSecond => FullSpeedMetersPerSecond * Balance.TorpedoSpeed;
+    public double TorpedoRangeMeters => GunRangeMeters * Balance.TorpedoRange;
 
     public List<Team> Teams { get; } = [];                  // in port and at sea
     public Dictionary<int, Ship> Ships { get; } = [];       // afloat, by ship id
     public List<Missile> Missiles { get; } = [];
+    public List<Torpedo> Torpedoes { get; } = [];
     public HashSet<PlayerConnection> Spectators { get; } = [];   // big screens showing this sea
     public int NextTeamNumber { get; set; } = 1;
 
@@ -22,11 +25,16 @@ public class Sea(string id, string name, double sizeMeters)
 
     // What happened this tick. Sent with the next state message, then cleared.
     public bool RosterChanged { get; set; }
-    public List<object> NewShots { get; } = [];
+    public List<Shot> NewShots { get; } = [];
     public List<object> Splashes { get; } = [];
     public List<object> Sinkings { get; } = [];
     public List<object> Victories { get; } = [];   // "Team X rules this sea" announcements
 
-    // Players whose team was sunk this tick: they get this tick's state, then their results.
-    public List<(PlayerConnection Connection, byte[] GameOver)> Departures { get; } = [];
+    // Players whose team was sunk this tick: they get this tick's state (as their team saw
+    // it), then their results.
+    public List<(PlayerConnection Connection, int TeamId, byte[] GameOver)> Departures { get; } = [];
 }
+
+// A missile fired this tick, for the next state message. Who fired it is public, but where
+// from is only sent to teams whose radar can see the ship that fired.
+public record Shot(int Id, Ship Ship, GeoPoint From, GeoPoint To, bool Heavy);

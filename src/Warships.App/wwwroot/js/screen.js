@@ -106,6 +106,7 @@ async function showSea(message) {
         missiles: [],
         splashes: [],
         wrecks: [],
+        torpedoes: [],
         map: null,
     };
     view = current;
@@ -138,15 +139,17 @@ function applyState(message) {
         view.teams = message.teams;
     }
 
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // The big screen sees every ship, including ones hidden from enemy radar.
     const present = new Set();
-    for (const [id, captain, team, classIndex, lon, lat, heading, , health, protectedFlag] of message.ships) {
+    for (const [id, captain, team, classIndex, lon, lat, heading, , health, protectedFlag, , smoke] of message.ships) {
         present.add(id);
         const previous = view.ships.get(id);
         const from = previous ? interpolate(previous, now) : { lon, lat, heading };
         view.ships.set(id, {
             captain, team, classIndex, lon, lat, heading, health,
             protected: protectedFlag === 1,
+            smoke: smoke === 1,
             fromLon: from.lon, fromLat: from.lat, fromHeading: from.heading,
             updatedAt: now,
         });
@@ -156,6 +159,9 @@ function applyState(message) {
             view.ships.delete(id);
         }
     }
+
+    // Torpedoes: [id, lon, lat, heading, team].
+    view.torpedoes = message.torpedoes ?? [];
 
     for (const shot of message.shots ?? []) {
         view.missiles.push({ id: shot.id, team: shot.team, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
@@ -266,6 +272,18 @@ function draw() {
         ring(c, toScreen(wreck.lon, wreck.lat), 10 + 40 * t, `rgba(255, 120, 40, ${1 - t})`, 4);
     }
 
+    // Torpedoes: a white streak pointing the way they run.
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = 2.5;
+    for (const [, lon, lat, heading] of view.torpedoes) {
+        const p = toScreen(lon, lat);
+        const angle = (heading * Math.PI) / 180;
+        c.beginPath();
+        c.moveTo(p.x - Math.sin(angle) * 10, p.y + Math.cos(angle) * 10);
+        c.lineTo(p.x + Math.sin(angle) * 4, p.y - Math.cos(angle) * 4);
+        c.stroke();
+    }
+
     // Ships: a triangle in the team's color pointing where the ship is heading, with
     // the captain's name above it (left out when the sea is crowded).
     const labels = view.ships.size <= 45;
@@ -278,6 +296,13 @@ function draw() {
         const color = teamColor(view.teams[ship.team]?.color ?? 0);
         if (ship.protected) {
             ring(c, p, size + 6, "rgba(127, 243, 255, 0.6)", 1.5);
+        }
+        if (ship.smoke) {
+            // A smoke screen: hidden from enemy radar, but the room can see it.
+            c.beginPath();
+            c.arc(p.x, p.y, size * 2.6, 0, 2 * Math.PI);
+            c.fillStyle = "rgba(170, 176, 184, 0.45)";
+            c.fill();
         }
         c.save();
         c.translate(p.x, p.y);
@@ -412,6 +437,7 @@ function showStats(stats) {
         ["Game tick", withMs(stats.queries.tick.averageMs), "of a 50 ms budget"],
         ["Water check", withMs(stats.queries.water.averageMs), "every ship, every tick"],
         ["Position writes", withMs(stats.queries.positions.averageMs), "every ship, every tick"],
+        ["Radar check", withMs(stats.queries.radar.averageMs), "who sees whom, every tick"],
         ["Splash query", stats.queries.splash.count ? withMs(stats.queries.splash.sinceStartMs) : "–", "average per missile"],
         ["Spawn query", stats.queries.spawn.count ? withMs(stats.queries.spawn.sinceStartMs) : "–", "average per team"],
     ];

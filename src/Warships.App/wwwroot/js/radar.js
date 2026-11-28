@@ -1,8 +1,9 @@
 import { forEachPolygon } from "./geo.js";
 
 // The ship's radar: a round scope centered on your ship, with your heading pointing up
-// (the same way the 3D view faces when you look ahead). Shows coastlines, every ship in the
-// sea, missiles in the air and where they'll land. Tap it to aim.
+// (the same way the 3D view faces when you look ahead). Shows coastlines, your team's
+// radar coverage (dashed circles), every ship your team can see, missiles in the air and
+// where they'll land, and torpedoes. Tap it to aim.
 export class Radar {
     constructor(canvas, map, projection) {
         this.canvas = canvas;
@@ -76,6 +77,18 @@ export class Radar {
         this.drawRings(rangeKm);
         this.drawSweep(now);
 
+        // Your team's radar coverage: enemies outside every dashed circle are invisible.
+        c.setLineDash([5, 5]);
+        c.strokeStyle = "rgba(155, 231, 168, 0.45)";
+        c.lineWidth = 1;
+        for (const ring of scene.radarRings ?? []) {
+            const p = this.toScreen(ring);
+            c.beginPath();
+            c.arc(p.x, p.y, ring.r * this.scale, 0, 2 * Math.PI);
+            c.stroke();
+        }
+        c.setLineDash([]);
+
         // Where your guns point, out to their range.
         if (scene.gunYaw !== null && scene.gunYaw !== undefined) {
             const yaw = (scene.gunYaw * Math.PI) / 180;
@@ -92,8 +105,9 @@ export class Radar {
 
         for (const missile of missiles) {
             const target = this.toScreen(missile.to);
+            const radiusKm = splashKm * (missile.heavy ? scene.heavyScale ?? 1 : 1);
             c.beginPath();
-            c.arc(target.x, target.y, Math.max(3, splashKm * this.scale), 0, 2 * Math.PI);
+            c.arc(target.x, target.y, Math.max(3, radiusKm * this.scale), 0, 2 * Math.PI);
             c.fillStyle = "rgba(255, 80, 80, 0.2)";
             c.fill();
             c.strokeStyle = "rgba(255, 110, 110, 0.9)";
@@ -104,10 +118,22 @@ export class Radar {
             c.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
         }
 
+        // Torpedoes: a short white streak pointing the way they run.
+        c.strokeStyle = "#ffffff";
+        c.lineWidth = 2;
+        for (const torpedo of scene.torpedoes ?? []) {
+            const p = this.toScreen(torpedo.pos);
+            const angle = ((torpedo.heading - heading) * Math.PI) / 180;
+            c.beginPath();
+            c.moveTo(p.x - Math.sin(angle) * 6, p.y + Math.cos(angle) * 6);
+            c.lineTo(p.x + Math.sin(angle) * 3, p.y - Math.cos(angle) * 3);
+            c.stroke();
+        }
+
         if (aim) {
             const p = this.toScreen(aim);
             c.beginPath();
-            c.arc(p.x, p.y, Math.max(4, splashKm * this.scale), 0, 2 * Math.PI);
+            c.arc(p.x, p.y, Math.max(4, (scene.aimSplashKm ?? splashKm) * this.scale), 0, 2 * Math.PI);
             c.setLineDash([3, 3]);
             c.strokeStyle = "#ffe066";
             c.lineWidth = 1.5;
@@ -129,6 +155,7 @@ export class Radar {
             c.lineTo(-size * 0.7, size);
             c.closePath();
             c.fillStyle = ship.own ? "#ffffff" : ship.color;
+            c.globalAlpha = ship.smoke ? 0.45 : 1;   // hidden in smoke from enemy radar
             c.fill();
             c.restore();
             if (!ship.own && rangeKm <= scene.labelRangeKm) {

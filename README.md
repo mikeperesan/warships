@@ -76,6 +76,10 @@ Plain `docker compose up` doesn't start the bots.
 7. **After sinking:** if your ship sinks, the camera follows a teammate's ship until your whole team is sunk. Then you see your results and go back to port.
 8. **Ruling the sea:** when the last rival team in your sea goes down, every captain there (and the big screen) sees "*Your team* rules the *sea*!", and it counts on your profile. The battle goes on for whoever sails in next.
 9. **Sound:** firing, splashes, hits, sinkings and a horn when you set sail, quieter the farther away they are. They're made in the browser with the Web Audio API, so there are no sound files. Turn sound off with the **Sound** button or M.
+10. **Abilities:** each ship has one, on the **E** key or the ability button under Fire, with its own cooldown.
+    - **Battleship, heavy shell (20 s):** arm it, and your next shot flies up to 1.6 times as far, splashes 1.4 times as wide and does 2 damage.
+    - **Destroyer, torpedo (15 s):** runs straight the way your guns point, at 3 times a destroyer's top speed, and hits the first enemy in its path for 2 damage. Land stops it.
+    - **Patrol boat, smoke screen (25 s):** for 8 seconds shells and torpedoes can't hit you. Firing ends it early.
 
 How it works:
 
@@ -93,6 +97,12 @@ How it works:
 - **Who can connect:** like the game, the chat server checks the JWT in the `auth_token` cookie with the auth server's public key, and checks the `Origin` header. Every message is sent under the username in the JWT, never a name from the browser.
 - **Who is in which room:** players never choose a room. Once a second, the chat server asks the app who is on which team and looking at which sea (`/internal/rooms`). The app only answers that on its second port, 8081, which nginx never sends anything to, so browsers can't reach it. A team's room closes when the team is gone.
 - **Limits:** messages are up to 200 characters, and each player can send 5 in a row, then one every 2 seconds. Line breaks become spaces, and characters that reverse the direction of text are removed. Each room keeps its last 30 messages in memory for players who arrive later; chat isn't saved in the database. The page shows messages with `textContent`, never as HTML.
+
+## Limited radar (optional)
+
+With `LIMITED_RADAR=true` in the server's `.env`, each team only sees enemy ships within its own ships' radar range: the battleship sees least far, the patrol boat farthest (the team's scout), and teammates share what they see. Enemies out of range are never sent to the browser, so they can't be found with developer tools either; a missile from a ship you can't see shows only where it will land. A patrol boat in smoke also drops off enemy radar. The radar shows your team's coverage as dashed circles.
+
+It's off by default, because the project requires that everyone in the shared space can see all other users and what they're doing. Turn it on for practice games.
 
 ## Leaderboard, profiles and ranks
 
@@ -166,6 +176,8 @@ What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 - **Keeping ships on the water** (every tick, 20 times a second). Before moving any ship, the game loop asks PostGIS, in one query for all moving ships, whether each ship's next position is still on its sea's water. A ship whose next step would hit land or cross the sea's edge stays put and is marked aground. Each sea's water is cut into small pieces (at most 128 points each) with `ST_Subdivide` and indexed with GiST, so `ST_Covers` only tests the one or two pieces under each ship instead of a polygon with thousands of points.
 - **Who a missile hits** (every time one lands). The game loop also writes every ship's position to the `ship_positions` table on every tick, in one batched statement. A landing missile runs `ST_DWithin` on `geography` values to find every ship within the splash radius, measured in real meters on the curved Earth. A GiST spatial index makes this an index lookup instead of checking every ship.
 - **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those. The app's database connections turn off Postgres's JIT compiler (`Options=-c jit=off` in `compose.yml`): it judged this query expensive and spent about 200 ms compiling it to machine code on every launch, far longer than the query itself takes to run.
+- **Radar** (every tick, with limited radar on). One query on `ship_positions` finds, for every team, the enemy ships within the radar range of any of its ships: a self-join with `ST_DWithin` on `geography`, so ranges are real meters on the curved Earth. The GiST index on `pos` turns each ship's "who is near me?" into an index lookup. Each team's state message then holds only what it can see.
+- **Torpedoes** (every tick while one is running). Torpedoes go into the same per-tick water check as ships (so land stops them), and one more query finds the enemy ships within hit range of each torpedo (`ST_DWithin` on `geography`, nearest first with `ST_Distance`).
 - **Fair rules on any sea.** Each sea's size (the square root of `ST_Area` of its water, in square meters) scales ship speed, gun range and splash radius.
 
 **Evidence:** `/api/stats` reports live timings for each kind of query, and `/stats.html` shows them as they change. We load-tested the deployed server (a DigitalOcean droplet with 2 GB of RAM) with practice bots fighting in the Mediterranean, adding captains in steps:

@@ -20,12 +20,21 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
     private readonly string? _eventSea = config["Event:Sea"] is { Length: > 0 } eventSea ? eventSea : null;
     private readonly TimeSpan _launchCountdown = TimeSpan.FromSeconds(
         Math.Clamp(config.GetValue("Event:CountdownSeconds", Balance.LaunchCountdown.TotalSeconds), 5, 300));
+
+    // Limited radar (LIMITED_RADAR in .env, off unless set): each team only sees enemies
+    // within its ships' radar range. Off, everyone in a sea sees everyone, as the course's
+    // "see all other users" requirement asks; turn it on for practice games.
+    private readonly bool _limitedRadar = config.GetValue("Game:LimitedRadar", false);
     private readonly ConcurrentQueue<Action> _inbox = new();
     private readonly Dictionary<string, Sea> _seas = [];
     private readonly Dictionary<int, PlayerConnection> _connections = [];   // by user id
     private int _nextShipId = 1;
     private int _nextTeamId = 1;
     private int _nextMissileId = 1;
+    private int _nextTorpedoId = 1;
+
+    // Radar: the enemy ships each team can see this tick (team id -> ship ids).
+    private Dictionary<int, HashSet<int>> _visible = [];
     private TimeSpan _lastTick = GameClock.Now;
     private TimeSpan _nextLobbyUpdate;
     private bool _positionsWereEmpty;
@@ -168,7 +177,14 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                     break;
                 case "fire":
                     var target = ReadPoint(message.GetProperty("at"));
-                    _inbox.Enqueue(() => Fire(connection, target));
+                    var heavy = message.TryGetProperty("heavy", out var heavyFlag) && heavyFlag.ValueKind == JsonValueKind.True;
+                    _inbox.Enqueue(() => Fire(connection, target, heavy));
+                    break;
+                case "ability":
+                    GeoPoint? toward = message.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.Array
+                        ? ReadPoint(at)
+                        : null;
+                    _inbox.Enqueue(() => UseAbility(connection, toward));
                     break;
             }
         }
@@ -209,7 +225,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         {
             try
             {
-                await geo.WritePositionsAsync(allShips);
+                await geo.WritePositionsAsync(allShips, now);
                 _positionsWereEmpty = allShips.Count == 0;
             }
             catch (Exception e)
@@ -217,6 +233,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 logger.LogError(e, "Writing ship positions failed");
             }
         }
+
+        // With every position saved: who can see whom (limited radar only), and which torpedoes hit.
+        await UpdateRadarAsync(_limitedRadar && allShips.Count > 0);
+        await CheckTorpedoesAsync(now);
 
         foreach (var sea in _seas.Values)
         {
@@ -259,6 +279,15 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
     private async Task MoveShipsAsync(double seconds)
     {
         var moves = new List<(Ship Ship, GeoPoint Next)>();
+        var torpedoMoves = new List<(Sea Sea, Torpedo Torpedo, GeoPoint Next, double Meters)>();
+        foreach (var sea in _seas.Values)
+        {
+            foreach (var torpedo in sea.Torpedoes)
+            {
+                var meters = sea.TorpedoSpeedMetersPerSecond * seconds;
+                torpedoMoves.Add((sea, torpedo, GeoMath.Move(torpedo.Position, torpedo.Heading, meters), meters));
+            }
+        }
         foreach (var sea in _seas.Values)
         {
             foreach (var ship in sea.Ships.Values)
@@ -274,21 +303,45 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 }
             }
         }
-        if (moves.Count == 0)
+        if (moves.Count == 0 && torpedoMoves.Count == 0)
         {
             return;
         }
 
+        // One PostGIS water check for every moving ship and torpedo (torpedoes go in with
+        // negative ids, so they can't be mistaken for ships).
         HashSet<int> offWater;
         try
         {
-            offWater = await geo.FindOffWaterAsync(moves.Select(m => (m.Ship.Id, m.Ship.Sea.Id, m.Next)).ToList());
+            offWater = await geo.FindOffWaterAsync(moves.Select(m => (m.Ship.Id, m.Ship.Sea.Id, m.Next))
+                .Concat(torpedoMoves.Select(m => (-m.Torpedo.Id, m.Sea.Id, m.Next)))
+                .ToList());
         }
         catch (Exception e)
         {
             // Without an answer, nobody moves this tick rather than risk sailing onto land.
             logger.LogError(e, "Water check failed");
-            offWater = moves.Select(m => m.Ship.Id).ToHashSet();
+            offWater = moves.Select(m => m.Ship.Id).Concat(torpedoMoves.Select(m => -m.Torpedo.Id)).ToHashSet();
+            torpedoMoves.Clear();   // and torpedoes wait too, rather than hit a coast that isn't there
+        }
+
+        // A torpedo that reaches land bursts on the shore; one that has run its range sinks.
+        foreach (var (sea, torpedo, next, meters) in torpedoMoves)
+        {
+            torpedo.RemainingMeters -= meters;
+            if (offWater.Contains(-torpedo.Id))
+            {
+                sea.Torpedoes.Remove(torpedo);
+                sea.Splashes.Add(new { missile = -torpedo.Id, at = Point(torpedo.Position), hits = Array.Empty<int>(), torpedo = true });
+            }
+            else if (torpedo.RemainingMeters <= 0)
+            {
+                sea.Torpedoes.Remove(torpedo);
+            }
+            else
+            {
+                torpedo.Position = next;
+            }
         }
 
         foreach (var (ship, next) in moves)
@@ -549,7 +602,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         }
     }
 
-    private void Fire(PlayerConnection connection, GeoPoint target)
+    private void Fire(PlayerConnection connection, GeoPoint target, bool heavy)
     {
         var ship = connection.Player?.Ship;
         var now = GameClock.Now;
@@ -561,30 +614,125 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         var player = ship.Captain;
         var sea = ship.Sea;
 
+        // The battleship's ability: a heavy shell flies farther and hits harder. The
+        // browser asks for one; the server decides whether it's ready.
+        var heavyShell = heavy && ship.Class.Id == "battleship" && ship.AbilityReadyAt <= now;
+        var range = sea.GunRangeMeters * (heavyShell ? Balance.HeavyShellRange : 1);
+
         // Out of range: the missile flies as far as it can in that direction.
         var distance = GeoMath.Distance(ship.Position, target);
-        if (distance > sea.GunRangeMeters)
+        if (distance > range)
         {
-            target = GeoMath.Lerp(ship.Position, target, sea.GunRangeMeters / distance);
+            target = GeoMath.Lerp(ship.Position, target, range / distance);
         }
 
-        var missile = new Missile(_nextMissileId++, player, ship.Position, target, now + Balance.MissileFlight);
+        var missile = new Missile(_nextMissileId++, player, ship.Position, target, now + Balance.MissileFlight, heavyShell);
         sea.Missiles.Add(missile);
         ship.ReadyToFireAt = now + Balance.Reload;
         ship.ProtectedUntil = now;   // firing ends spawn protection: no attacking from safety
-        player.ShotsFired++;
-
-        sea.NewShots.Add(new
+        ship.SmokeUntil = now;       // and gives a smoke screen away
+        if (heavyShell)
         {
-            id = missile.Id,
-            ship = ship.Id,
-            captain = player.UserId,
-            team = player.Team.Id,
-            from = Point(missile.From),
-            to = Point(missile.Target),
-            flightMs = Balance.MissileFlight.TotalMilliseconds,
-            reloadMs = Balance.Reload.TotalMilliseconds,
-        });
+            ship.AbilityReadyAt = now + ship.Class.AbilityCooldown;
+        }
+        player.ShotsFired++;
+        sea.NewShots.Add(new Shot(missile.Id, ship, ship.Position, target, heavyShell));
+    }
+
+    // Each ship's ability (the E key). Destroyer: a torpedo toward `toward`. Patrol boat: a
+    // smoke screen. The battleship's heavy shell comes with its next shot instead (Fire).
+    private void UseAbility(PlayerConnection connection, GeoPoint? toward)
+    {
+        var ship = connection.Player?.Ship;
+        var now = GameClock.Now;
+        if (ship is null || ship.AbilityReadyAt > now)
+        {
+            return;
+        }
+        var sea = ship.Sea;
+        switch (ship.Class.Id)
+        {
+            case "destroyer" when toward is { } spot && GeoMath.Distance(ship.Position, spot) > 1:
+                var heading = GeoMath.Bearing(ship.Position, spot);
+                sea.Torpedoes.Add(new Torpedo(_nextTorpedoId++, ship.Captain, ship.Position, heading, sea.TorpedoRangeMeters));
+                ship.ProtectedUntil = now;   // attacking ends spawn protection
+                break;
+            case "patrol":
+                ship.SmokeUntil = now + Balance.SmokeDuration;
+                break;
+            default:
+                return;
+        }
+        ship.AbilityReadyAt = now + ship.Class.AbilityCooldown;
+    }
+
+    // Radar, every tick: one PostGIS query finds the enemy ships each team can see.
+    private async Task UpdateRadarAsync(bool needed)
+    {
+        if (!needed)
+        {
+            _visible = [];
+            return;
+        }
+        try
+        {
+            var visible = new Dictionary<int, HashSet<int>>();
+            foreach (var (teamId, shipId) in await geo.VisibleShipsAsync())
+            {
+                if (!visible.TryGetValue(teamId, out var ships))
+                {
+                    visible[teamId] = ships = [];
+                }
+                ships.Add(shipId);
+            }
+            _visible = visible;
+        }
+        catch (Exception e)
+        {
+            // Keep last tick's picture rather than blind everyone.
+            logger.LogError(e, "Radar check failed");
+        }
+    }
+
+    // Torpedoes that reached an enemy ship this tick. A torpedo hits the nearest one, unless
+    // it's still under spawn protection.
+    private async Task CheckTorpedoesAsync(TimeSpan now)
+    {
+        var running = _seas.Values.SelectMany(sea => sea.Torpedoes.Select(torpedo => (Sea: sea, Torpedo: torpedo))).ToList();
+        if (running.Count == 0)
+        {
+            return;
+        }
+        List<(int TorpedoId, int ShipId)> reached;
+        try
+        {
+            reached = await geo.TorpedoHitsAsync(running.Select(r => (r.Torpedo.Id, r.Sea.Id, r.Torpedo.Owner.Team.Id,
+                r.Torpedo.Position, r.Sea.SplashRadiusMeters * Balance.TorpedoHitRadius)).ToList());
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Torpedo check failed");
+            return;
+        }
+
+        foreach (var (sea, torpedo) in running)
+        {
+            var target = reached.Where(hit => hit.TorpedoId == torpedo.Id)
+                .Select(hit => sea.Ships.GetValueOrDefault(hit.ShipId))
+                .FirstOrDefault(ship => ship is not null && ship.ProtectedUntil <= now && ship.SmokeUntil <= now);
+            if (target is null)
+            {
+                continue;
+            }
+            sea.Torpedoes.Remove(torpedo);
+            target.Health -= Balance.TorpedoDamage;
+            torpedo.Owner.Hits++;
+            sea.Splashes.Add(new { missile = -torpedo.Id, at = Point(torpedo.Position), hits = new[] { target.Id }, torpedo = true });
+            if (target.Health <= 0)
+            {
+                SinkShip(sea, target, torpedo.Owner, now);
+            }
+        }
     }
 
     private async Task LandMissileAsync(Sea sea, Missile missile, TimeSpan now)
@@ -592,7 +740,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         List<int> nearby;
         try
         {
-            nearby = await geo.ShipsWithinAsync(sea.Id, missile.Target, sea.SplashRadiusMeters);
+            var radius = sea.SplashRadiusMeters * (missile.Heavy ? Balance.HeavyShellSplash : 1);
+            nearby = await geo.ShipsWithinAsync(sea.Id, missile.Target, radius);
         }
         catch (Exception e)
         {
@@ -607,14 +756,15 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             {
                 continue;
             }
-            // Teammates can't hurt each other, and new ships are briefly protected.
-            if (ship.Team == missile.Owner.Team || ship.ProtectedUntil > now)
+            // Teammates can't hurt each other, new ships are briefly protected, and shells
+            // can't find a ship inside a smoke screen.
+            if (ship.Team == missile.Owner.Team || ship.ProtectedUntil > now || ship.SmokeUntil > now)
             {
                 continue;
             }
 
             hits.Add(ship.Id);
-            ship.Health--;
+            ship.Health -= missile.Heavy ? Balance.HeavyShellDamage : 1;
             missile.Owner.Hits++;
             if (ship.Health <= 0)
             {
@@ -622,7 +772,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             }
         }
 
-        sea.Splashes.Add(new { missile = missile.Id, at = Point(missile.Target), hits });
+        sea.Splashes.Add(new { missile = missile.Id, at = Point(missile.Target), hits, heavy = missile.Heavy });
     }
 
     private void SinkShip(Sea sea, Ship ship, Player sinker, TimeSpan now)
@@ -697,7 +847,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         foreach (var player in team.Crew.Values)
         {
             player.Connection.Player = null;
-            sea.Departures.Add((player.Connection, GameOverMessage(player, now, teamSunk: true)));
+            sea.Departures.Add((player.Connection, team.Id, GameOverMessage(player, now, teamSunk: true)));
             SaveLife(player);
         }
 
@@ -727,11 +877,14 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
     // One message per sea per tick, serialized once and sent to everyone at sea there.
     // Ships are compact arrays:
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // Radar is limited, so each team gets its own message: its own ships, plus the enemy
+    // ships its radar sees this tick. Enemies out of sight are never sent, so they can't be
+    // found in the browser either. Big screens see everything.
     private void BroadcastState(Sea sea, TimeSpan now)
     {
-        var recipients = sea.PlayersAtSea.Select(player => player.Connection).Concat(sea.Spectators).ToList();
-        if (recipients.Count == 0 && sea.Departures.Count == 0)
+        var players = sea.PlayersAtSea.ToList();
+        if (players.Count == 0 && sea.Spectators.Count == 0 && sea.Departures.Count == 0)
         {
             // Nobody to tell. Still drop this tick's events, or the next team to sail here
             // would get old shots, sinkings and victories.
@@ -739,10 +892,75 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             return;
         }
 
-        var message = new Dictionary<string, object>
+        // What everyone gets, whatever their team.
+        var shared = new Dictionary<string, object>
         {
             ["type"] = "state",
-            ["ships"] = sea.Ships.Values.Select(ship => new object[]
+            // Torpedoes are always visible: their wake gives them away. [id, lon, lat, heading, team]
+            ["torpedoes"] = sea.Torpedoes.Select(t => new object[]
+            {
+                t.Id, Math.Round(t.Position.Lon, 5), Math.Round(t.Position.Lat, 5), Math.Round(t.Heading, 1), t.Owner.Team.Id,
+            }).ToArray(),
+        };
+        if (sea.RosterChanged)
+        {
+            var teams = sea.Teams.Where(team => team.State == TeamState.AtSea).ToList();
+            shared["teams"] = teams.ToDictionary(team => team.Id.ToString(), team => new { name = team.Name, color = team.Color });
+            shared["players"] = teams.SelectMany(team => team.Crew.Values)
+                .ToDictionary(player => player.UserId.ToString(), player => player.Username);
+            sea.RosterChanged = false;
+        }
+        if (sea.Splashes.Count > 0)
+        {
+            shared["splashes"] = sea.Splashes.ToArray();
+        }
+        if (sea.Sinkings.Count > 0)
+        {
+            shared["sunk"] = sea.Sinkings.ToArray();
+        }
+        if (sea.Victories.Count > 0)
+        {
+            shared["victory"] = sea.Victories[^1];
+        }
+
+        // One message per team (team id 0: the big screens' view of everything).
+        var views = new Dictionary<int, byte[]>();
+        byte[] ViewFor(int teamId)
+        {
+            if (!views.TryGetValue(teamId, out var bytes))
+            {
+                views[teamId] = bytes = StateMessage(sea, shared, teamId, now);
+            }
+            return bytes;
+        }
+
+        foreach (var player in players)
+        {
+            player.Connection.Send(ViewFor(player.Team.Id));
+        }
+        foreach (var screen in sea.Spectators)
+        {
+            screen.Send(ViewFor(0));
+        }
+        foreach (var (connection, teamId, gameOver) in sea.Departures)
+        {
+            connection.Send(ViewFor(teamId));
+            connection.Send(gameOver);
+            SendLobbyView(connection);
+        }
+
+        ClearEvents(sea);
+    }
+
+    private byte[] StateMessage(Sea sea, Dictionary<string, object> shared, int teamId, TimeSpan now)
+    {
+        var everything = teamId == 0 || !_limitedRadar;
+        var seen = _visible.GetValueOrDefault(teamId);
+        bool Sees(Ship ship) => everything || ship.Team.Id == teamId || (seen?.Contains(ship.Id) ?? false);
+
+        var message = new Dictionary<string, object>(shared)
+        {
+            ["ships"] = sea.Ships.Values.Where(Sees).Select(ship => new object[]
             {
                 ship.Id,
                 ship.Captain.UserId,
@@ -755,46 +973,33 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 ship.Health,
                 ship.ProtectedUntil > now ? 1 : 0,
                 ship.Aground ? 1 : 0,
+                ship.SmokeUntil > now ? 1 : 0,
             }).ToArray(),
         };
-        if (sea.RosterChanged)
-        {
-            var teams = sea.Teams.Where(team => team.State == TeamState.AtSea).ToList();
-            message["teams"] = teams.ToDictionary(team => team.Id.ToString(), team => new { name = team.Name, color = team.Color });
-            message["players"] = teams.SelectMany(team => team.Crew.Values)
-                .ToDictionary(player => player.UserId.ToString(), player => player.Username);
-            sea.RosterChanged = false;
-        }
         if (sea.NewShots.Count > 0)
         {
-            message["shots"] = sea.NewShots.ToArray();
+            // Everyone sees where a missile will land. Only teams that can see the ship that
+            // fired it learn where it came from.
+            message["shots"] = sea.NewShots.Select(shot => new
+            {
+                id = shot.Id,
+                ship = shot.Ship.Id,
+                captain = shot.Ship.Captain.UserId,
+                team = shot.Ship.Team.Id,
+                from = Sees(shot.Ship) ? Point(shot.From) : null,
+                to = Point(shot.To),
+                heavy = shot.Heavy,
+                flightMs = Balance.MissileFlight.TotalMilliseconds,
+                reloadMs = Balance.Reload.TotalMilliseconds,
+            }).ToArray();
         }
-        if (sea.Splashes.Count > 0)
+        if (teamId != 0)
         {
-            message["splashes"] = sea.Splashes.ToArray();
+            // When each of this team's ships can use its ability again, in milliseconds from now.
+            message["abilities"] = sea.Ships.Values.Where(ship => ship.Team.Id == teamId)
+                .ToDictionary(ship => ship.Id.ToString(), ship => Math.Max(0, Math.Round((ship.AbilityReadyAt - now).TotalMilliseconds)));
         }
-        if (sea.Sinkings.Count > 0)
-        {
-            message["sunk"] = sea.Sinkings.ToArray();
-        }
-        if (sea.Victories.Count > 0)
-        {
-            message["victory"] = sea.Victories[^1];
-        }
-
-        var bytes = Json(message);
-        foreach (var connection in recipients)
-        {
-            connection.Send(bytes);
-        }
-        foreach (var (connection, gameOver) in sea.Departures)
-        {
-            connection.Send(bytes);
-            connection.Send(gameOver);
-            SendLobbyView(connection);
-        }
-
-        ClearEvents(sea);
+        return Json(message);
     }
 
     private static void ClearEvents(Sea sea)
@@ -920,7 +1125,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         });
     }
 
-    private static byte[] LaunchedMessage(Player player)
+    private byte[] LaunchedMessage(Player player)
     {
         var team = player.Team;
         var sea = team.Sea;
@@ -930,6 +1135,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             sea = new { id = sea.Id, name = sea.Name },
             team = new { id = team.Id, name = team.Name, color = team.Color },
             ship = player.Ship!.Id,
+            shipClass = player.ShipClass.Id,
             rules = new
             {
                 seaSizeMeters = sea.SizeMeters,
@@ -939,6 +1145,13 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 throttleLevels = Balance.ThrottleLevels,
                 reloadMs = Balance.Reload.TotalMilliseconds,
                 flightMs = Balance.MissileFlight.TotalMilliseconds,
+                heavyShellRangeMeters = sea.GunRangeMeters * Balance.HeavyShellRange,
+                heavyShellSplashMeters = sea.SplashRadiusMeters * Balance.HeavyShellSplash,
+                torpedoRangeMeters = sea.TorpedoRangeMeters,
+                torpedoSpeedMetersPerSecond = sea.TorpedoSpeedMetersPerSecond,
+                torpedoHitMeters = sea.SplashRadiusMeters * Balance.TorpedoHitRadius,
+                smokeMs = Balance.SmokeDuration.TotalMilliseconds,
+                limitedRadar = _limitedRadar,
             },
             classes = Balance.Classes.Select(c => new
             {
@@ -947,6 +1160,9 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 health = c.Health,
                 speedFactor = c.SpeedFactor,
                 turnDegreesPerSecond = c.TurnDegreesPerSecond,
+                radarMeters = sea.SizeMeters * c.RadarRange,
+                ability = c.Ability,
+                abilityCooldownMs = c.AbilityCooldown.TotalMilliseconds,
             }),
         });
     }

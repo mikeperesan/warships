@@ -32,6 +32,15 @@ public static class GeoMath
         return 2 * EarthRadiusMeters * Math.Asin(Math.Min(1, Math.Sqrt(h)));
     }
 
+    // The compass direction from one point to another (0 = north, 90 = east), on the same
+    // flat approximation as Move.
+    public static double Bearing(GeoPoint from, GeoPoint to)
+    {
+        var east = (to.Lon - from.Lon) * Math.Cos(ToRadians(from.Lat));
+        var north = to.Lat - from.Lat;
+        return (Math.Atan2(east, north) * 180 / Math.PI + 360) % 360;
+    }
+
     // The point a fraction t of the way along the straight longitude/latitude line from a to b.
     public static GeoPoint Lerp(GeoPoint a, GeoPoint b, double t) =>
         new(a.Lon + (b.Lon - a.Lon) * t, a.Lat + (b.Lat - a.Lat) * t);

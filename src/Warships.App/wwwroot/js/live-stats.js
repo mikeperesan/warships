@@ -6,6 +6,8 @@ export const QUERIES = [
     { key: "tick", name: "Whole game tick", when: "20 times a second (budget: 50 ms)", path: s => s.ticks },
     { key: "water", name: "Water check for every moving ship", when: "Every tick", path: s => s.postgis.waterChecksEveryTick },
     { key: "positions", name: "Writing every ship's position", when: "Every tick", path: s => s.postgis.positionWritesEveryTick },
+    { key: "radar", name: "Radar: who sees whom (ST_DWithin)", when: "Every tick", path: s => s.postgis.radarChecksEveryTick },
+    { key: "torpedo", name: "Torpedo hits (ST_DWithin)", when: "Every tick a torpedo runs", path: s => s.postgis.torpedoChecks },
     { key: "splash", name: "Splash query (ST_DWithin)", when: "Each landing missile", path: s => s.postgis.splashQueries },
     { key: "spawn", name: "Spawn query (ST_GeneratePoints)", when: "Each team launch", path: s => s.postgis.spawnQueries },
 ];

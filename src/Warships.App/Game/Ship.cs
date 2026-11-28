@@ -17,6 +17,10 @@ public class Ship(int id, Player captain, GeoPoint position, double heading)
     public int Health { get; set; } = captain.ShipClass.Health;
     public TimeSpan ReadyToFireAt { get; set; }    // game time (GameClock)
     public TimeSpan ProtectedUntil { get; set; }
+    public TimeSpan AbilityReadyAt { get; set; }   // when this ship's ability can be used again
+    public TimeSpan SmokeUntil { get; set; }       // patrol boats: hidden from enemy radar until then
+
+    public double RadarMeters => Sea.SizeMeters * Class.RadarRange;
 
     public void Turn(double seconds)
     {

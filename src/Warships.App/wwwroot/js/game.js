@@ -53,6 +53,10 @@ const ui = {
     chatHome: $("chat-home"),
     soundToggle: $("sound-toggle"),
     victory: $("victory"),
+    abilityButton: $("ability-button"),
+    abilityName: $("ability-name"),
+    abilityState: $("ability-state"),
+    abilityBar: $("ability-bar"),
     victoryTitle: $("victory-title"),
     victoryDetail: $("victory-detail"),
     bridge: document.querySelector("#game .bridge"),
@@ -134,6 +138,10 @@ async function startBattle(message) {
         sea: message.sea,
         team: message.team,
         myShipId: message.ship,
+        myClass: message.shipClass,
+        abilityReadyAt: 0,      // when your ship's ability can be used again
+        heavyArmed: false,      // battleship: the next shot is a heavy shell
+        torpedoes: new Map(),
         rules: message.rules,
         classes: message.classes,
         ships: new Map(),
@@ -154,6 +162,7 @@ async function startBattle(message) {
         radar: null,
     };
     ui.seaName.textContent = message.sea.name;
+    ui.abilityName.textContent = message.classes.find(c => c.id === message.shipClass)?.ability ?? "Ability";
     ui.teamName.textContent = message.team.name;
     ui.results.hidden = true;
     ui.home.hidden = true;
@@ -223,13 +232,18 @@ function showTutorialOnce() {
             ["Speed", "Tap Stop, Half or Full."],
             ["Aim", "Drag the view, or tap the sea or the radar. Your guns point where you look."],
             ["Fire", "Hold the red button. The longer you hold, the farther it flies. Let go to fire."],
+            ["Ability", "Tap the ability button: a heavy shell, a torpedo or a smoke screen, depending on your ship."],
         ]
         : [
             ["Steer", "Hold A or D, or the ◀ Port and Starboard ▶ buttons."],
             ["Speed", "W and S change speed: Stop, Half, Full."],
             ["Aim", "Drag the view, or click the sea or the radar. Your guns point where you look."],
             ["Fire", "Hold Space. The longer you hold, the farther it flies. Let go to fire."],
+            ["Ability", "E: a heavy shell (battleship), a torpedo (destroyer) or a smoke screen (patrol boat)."],
         ];
+    if (battle?.rules.limitedRadar) {
+        steps.push(["Radar", "You only see enemies inside your team's radar circles. The patrol boat sees farthest."]);
+    }
     steps.push(["Safe start", "Nobody can hit you for the first few seconds, unless you fire first."]);
     ui.tutorialSteps.replaceChildren(...steps.map(([title, text]) => {
         const item = element("li", "");
@@ -294,9 +308,10 @@ function applyState(message) {
         battle.teams = message.teams;
     }
 
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // With limited radar these are your team's ships and the enemies your team can see.
     const present = new Set();
-    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, aground] of message.ships) {
+    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, aground, smoke] of message.ships) {
         present.add(id);
         const previous = battle.ships.get(id);
         const from = previous ? interpolate(previous, now) : { lon, lat, heading };
@@ -304,6 +319,7 @@ function applyState(message) {
             id, captain, team, classIndex, lon, lat, heading, throttle, health,
             protected: protectedFlag === 1,
             aground: aground === 1,
+            smoke: smoke === 1,
             fromLon: from.lon,
             fromLat: from.lat,
             fromHeading: from.heading,
@@ -321,7 +337,9 @@ function applyState(message) {
     }
 
     for (const shot of message.shots ?? []) {
-        battle.missiles.push({ id: shot.id, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
+        // A missile from a ship your radar can't see comes without a starting point: you
+        // only see where it will land.
+        battle.missiles.push({ id: shot.id, from: shot.from ?? shot.to, to: shot.to, heavy: shot.heavy, firedAt: now, landsAt: now + shot.flightMs });
         soundAt(shot.from, shot.ship === battle.myShipId ? 1 : 0.6, sounds.fire);
         if (shot.ship === battle.myShipId) {
             battle.reloadUntil = now + shot.reloadMs;
@@ -350,6 +368,16 @@ function applyState(message) {
     }
     if (message.victory) {
         showVictory(message.victory);
+    }
+
+    // Torpedoes: [id, lon, lat, heading, team]. Between messages they run on (see draw).
+    battle.torpedoes = new Map((message.torpedoes ?? []).map(([id, lon, lat, heading, team]) =>
+        [id, { id, lon, lat, heading, team, updatedAt: now }]));
+
+    // When your ability is ready again, by the server's clock.
+    const abilityMs = message.abilities?.[battle.myShipId];
+    if (abilityMs !== undefined) {
+        battle.abilityReadyAt = now + abilityMs;
     }
 }
 
@@ -420,18 +448,37 @@ function draw() {
         const to = projection.toKm(missile.to[0], missile.to[1]);
         const progress = Math.min(1, Math.max(0, (now - missile.firedAt) / (missile.landsAt - missile.firedAt)));
         return {
-            id: missile.id, from, to, progress,
+            id: missile.id, from, to, progress, heavy: missile.heavy,
             distance: distanceKm(from, to),
             position: { x: from.x + (to.x - from.x) * progress, y: from.y + (to.y - from.y) * progress },
         };
     });
     const splashes = battle.splashes.map(splash => ({ ...splash, at: projection.toKm(splash.at[0], splash.at[1]) }));
 
+    // Torpedoes run on along their heading between the server's messages.
+    const torpedoKmPerMs = battle.rules.torpedoSpeedMetersPerSecond / 1e6;
+    const torpedoes = [...battle.torpedoes.values()].map(torpedo => {
+        const start = projection.toKm(torpedo.lon, torpedo.lat);
+        const ahead = Math.min(250, now - torpedo.updatedAt) * torpedoKmPerMs;
+        const radians = (torpedo.heading * Math.PI) / 180;
+        return {
+            id: torpedo.id, heading: torpedo.heading, friendly: torpedo.team === battle.team.id,
+            pos: { x: start.x + Math.sin(radians) * ahead, y: start.y + Math.cos(radians) * ahead },
+        };
+    });
+
+    // With limited radar (LIMITED_RADAR on the server): your team's coverage, a circle around
+    // each of its ships. Enemies outside every circle aren't sent to you at all.
+    const radarRings = !battle.rules.limitedRadar ? [] : ships.filter(ship => ship.friendly)
+        .map(ship => ({ x: ship.pos.x, y: ship.pos.y, r: battle.classes[ship.classIndex].radarMeters / 1000 }));
+    const heavyScale = battle.rules.heavyShellSplashMeters / battle.rules.splashRadiusMeters;
+
     // While fire is held, show where the missile would land if released now.
     const own = ships.find(ship => ship.own);
     const aim = own && battle.charge !== null ? landingSpot(own, chargeDistanceKm(now)) : null;
 
-    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim });
+    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim, torpedoes,
+        aimScale: battle.heavyArmed ? heavyScale : 1 });
     if (viewShip) {
         battle.radar.render({
             now,
@@ -445,6 +492,10 @@ function draw() {
             gunYaw: own ? battle.lookYaw : null,
             gunRangeKm: battle.rules.gunRangeMeters / 1000,
             splashKm: battle.rules.splashRadiusMeters / 1000,
+            heavyScale,
+            aimSplashKm: (battle.rules.splashRadiusMeters / 1000) * (battle.heavyArmed ? heavyScale : 1),
+            torpedoes,
+            radarRings,
         });
     }
 
@@ -461,7 +512,6 @@ function rangeOptions() {
 
 function updatePanels(now, ships, viewShip) {
     const own = ships.find(ship => ship.own);
-    const gunKm = battle.rules.gunRangeMeters / 1000;
 
     setText(ui.heading, viewShip ? `${String(Math.round(viewShip.heading) % 360).padStart(3, "0")}°` : "---");
     setText(ui.speed, own ? THROTTLE_NAMES[own.throttle] : "—");
@@ -475,7 +525,7 @@ function updatePanels(now, ships, viewShip) {
     } else {
         setText(ui.target, "—");
     }
-    const chargeFraction = charging ? (chargeDistanceKm(now) / gunKm - MIN_RANGE_FRACTION) / (1 - MIN_RANGE_FRACTION) : 0;
+    const chargeFraction = charging ? (chargeDistanceKm(now) / firingRangeKm() - MIN_RANGE_FRACTION) / (1 - MIN_RANGE_FRACTION) : 0;
     ui.chargeBar.style.width = `${chargeFraction * 100}%`;
 
     const reloadLeft = Math.max(0, battle.reloadUntil - now);
@@ -485,6 +535,14 @@ function updatePanels(now, ships, viewShip) {
         charging ? "Release to fire"
             : reloadLeft > 0 ? `Reloading ${(reloadLeft / 1000).toFixed(1)} s`
                 : "Hold to fire");
+
+    // Ability: ready, armed (the battleship's heavy shell), or cooling down.
+    const abilityLeft = Math.max(0, battle.abilityReadyAt - now);
+    const cooldown = battle.classes.find(c => c.id === battle.myClass)?.abilityCooldownMs ?? 1;
+    ui.abilityBar.style.width = `${100 - Math.min(1, abilityLeft / cooldown) * 100}%`;
+    ui.abilityButton.disabled = !own || battle.over || abilityLeft > 0;
+    ui.abilityButton.classList.toggle("armed", battle.heavyArmed);
+    setText(ui.abilityState, battle.heavyArmed ? "armed: fire!" : abilityLeft > 0 ? `${Math.ceil(abilityLeft / 1000)} s` : "ready");
 
     if (own) {
         setText(ui.hull, "■".repeat(own.health) + "□".repeat(own.maxHealth - own.health));
@@ -520,6 +578,10 @@ function updatePanels(now, ships, viewShip) {
         banner = viewShip ? `Your ship sank. Watching ${viewShip.name}'s ${battle.classes[viewShip.classIndex].name}.` : "Your ship sank.";
     } else if (own.aground) {
         banner = "AGROUND: land or the edge of the sea is ahead. Turn away.";
+    } else if (own.smoke) {
+        banner = battle.rules.limitedRadar
+            ? "Smoke screen: enemy radar can't see you and shells can't hit you. Firing gives you away."
+            : "Smoke screen: shells and torpedoes can't hit you. Firing gives you away.";
     } else if (own.protected) {
         banner = "Spawn protection: you can't be hit until it ends or you fire.";
     }
@@ -567,6 +629,7 @@ function setUpControls() {
     ui.backToPort.addEventListener("click", backToPort);
     ui.playAgain.addEventListener("click", playAgain);
     ui.tutorialOk.addEventListener("click", closeTutorial);
+    ui.abilityButton.addEventListener("click", useAbility);
     ui.soundToggle.addEventListener("click", () => {
         setMuted(!isMuted());
         showSoundSetting();
@@ -661,6 +724,9 @@ function onKeyDown(event) {
         case "c":
             battle.lookYaw = 0;
             break;
+        case "e":
+            useAbility();
+            break;
         case "m":
             setMuted(!isMuted());
             showSoundSetting();
@@ -749,8 +815,38 @@ function turnGunsToward(spot) {
 
 function chargeDistanceKm(now) {
     const fraction = Math.min(1, (now - battle.charge) / CHARGE_MS);
-    const gunKm = battle.rules.gunRangeMeters / 1000;
-    return gunKm * (MIN_RANGE_FRACTION + (1 - MIN_RANGE_FRACTION) * fraction);
+    return firingRangeKm() * (MIN_RANGE_FRACTION + (1 - MIN_RANGE_FRACTION) * fraction);
+}
+
+// How far your guns reach right now: farther with a heavy shell armed.
+function firingRangeKm() {
+    return (battle.heavyArmed ? battle.rules.heavyShellRangeMeters : battle.rules.gunRangeMeters) / 1000;
+}
+
+// Your ship's ability (E, or the ability button). Battleship: arm a heavy shell for the
+// next shot. Destroyer: a torpedo along the way your guns point. Patrol boat: smoke.
+function useAbility() {
+    const now = performance.now();
+    const own = battle?.alive && !battle.over ? ownShipNow(now) : null;
+    if (!own || now < battle.abilityReadyAt) {
+        return;
+    }
+    switch (battle.myClass) {
+        case "battleship":
+            battle.heavyArmed = !battle.heavyArmed;
+            break;
+        case "destroyer": {
+            const target = landingSpot(own, battle.rules.torpedoRangeMeters / 1000);
+            const spot = battle.projection.toLonLat(target.x, target.y);
+            send({ type: "ability", at: [spot.lon, spot.lat] });
+            battle.abilityReadyAt = now + 1000;   // until the server says exactly
+            break;
+        }
+        case "patrol":
+            send({ type: "ability" });
+            battle.abilityReadyAt = now + 1000;
+            break;
+    }
 }
 
 // Where a missile lands if it flies `distance` km along the guns' bearing.
@@ -780,7 +876,8 @@ function releaseCharge() {
     }
     const target = landingSpot(own, distance);
     const spot = battle.projection.toLonLat(target.x, target.y);
-    send({ type: "fire", at: [spot.lon, spot.lat] });
+    send(battle.heavyArmed ? { type: "fire", at: [spot.lon, spot.lat], heavy: true } : { type: "fire", at: [spot.lon, spot.lat] });
+    battle.heavyArmed = false;
     // Assume it fired. The server's shot message sets the exact reload time.
     battle.reloadUntil = now + battle.rules.reloadMs;
 }

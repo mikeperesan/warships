@@ -20,6 +20,7 @@ export class BridgeView {
         const rangeKm = rules.gunRangeMeters / 1000;
         this.shipLength = seaKm * 0.004;
         this.splashKm = rules.splashRadiusMeters / 1000;
+        this.heavyScale = (rules.heavyShellSplashMeters ?? rules.splashRadiusMeters) / rules.splashRadiusMeters;
 
         this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true });
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -52,6 +53,7 @@ export class BridgeView {
         this.ships = new Map();      // ship id -> everything drawn for that ship
         this.missiles = new Map();   // missile id -> { head, trail, target }
         this.splashes = new Map();   // splash key -> { column, ring, fireball, smoke }
+        this.torpedoes = new Map();  // torpedo id -> { head, wake }
 
         // While fire is held: a circle where the missile will land, and a beam above it,
         // since a circle lying flat on the water is hard to see far away.
@@ -128,6 +130,8 @@ export class BridgeView {
         this.updateShips(scene.ships, scene.now);
         this.updateMissiles(scene.missiles);
         this.updateSplashes(scene.splashes, scene.now);
+        this.updateTorpedoes(scene.torpedoes ?? [], scene.now);
+        this.aimMarker.scale.setScalar(scene.aimScale ?? 1);
 
         this.aimMarker.visible = scene.aim !== null;
         if (scene.aim) {
@@ -196,6 +200,24 @@ export class BridgeView {
             // one more hit would sink it.
             const damage = ship.maxHealth > 1 ? (ship.maxHealth - ship.health) / (ship.maxHealth - 1) : 0;
             entry.smoke.update(now, damage);
+
+            // A patrol boat's smoke screen: a slowly turning cloud around it. Only its own
+            // team ever sees this, since enemy radar can't see the boat at all.
+            if (ship.smoke && !entry.smokeScreen) {
+                entry.smokeScreen = new THREE.Group();
+                for (let i = 0; i < 8; i++) {
+                    const puff = smokeSprite(length * (1.2 + (i % 3) * 0.35));
+                    puff.material.opacity = ship.own ? 0.35 : 0.75;   // you can still see out of your own smoke
+                    const angle = (i / 8) * Math.PI * 2;
+                    puff.position.set(Math.cos(angle) * length * 0.7, length * (0.25 + (i % 2) * 0.2), Math.sin(angle) * length * 0.7);
+                    entry.smokeScreen.add(puff);
+                }
+                entry.group.add(entry.smokeScreen);
+            }
+            if (entry.smokeScreen) {
+                entry.smokeScreen.visible = ship.smoke;
+                entry.smokeScreen.rotation.y = seconds * 0.3;
+            }
 
             this.updateLabel(entry, ship, length);
         }
@@ -273,6 +295,9 @@ export class BridgeView {
                     new THREE.MeshBasicMaterial({ color: "#ff5a4e", transparent: true, opacity: 0.18, depthWrite: false, toneMapped: false }));
                 target.add(disc);
                 target.position.set(missile.to.x, 0.03, -missile.to.y);
+                if (missile.heavy) {
+                    target.scale.setScalar(this.heavyScale);   // a heavy shell splashes wider
+                }
                 this.scene.add(head, trail, target);
                 entry = { head, trail, target };
                 this.missiles.set(missile.id, entry);
@@ -301,6 +326,32 @@ export class BridgeView {
     }
 
     // A column of water and a ring spreading out. A hit adds a fireball and black smoke.
+    // Torpedoes: a small glow just above the water with a foam wake behind it.
+    updateTorpedoes(torpedoes, now) {
+        const seen = new Set();
+        for (const torpedo of torpedoes) {
+            seen.add(torpedo.id);
+            let entry = this.torpedoes.get(torpedo.id);
+            if (!entry) {
+                const head = glowSprite(torpedo.friendly ? "#b9ffcf" : "#ffffff", this.shipLength * 0.3);
+                const wake = new Wake(this.shipLength * 0.2);   // a thin streak, not a ship's wake
+                this.scene.add(head, wake.mesh);
+                entry = { head, wake };
+                this.torpedoes.set(torpedo.id, entry);
+            }
+            entry.head.position.set(torpedo.pos.x, 0.05, -torpedo.pos.y);
+            entry.wake.update({ x: torpedo.pos.x, z: -torpedo.pos.y }, true, now);
+        }
+        for (const [id, entry] of this.torpedoes) {
+            if (!seen.has(id)) {
+                this.scene.remove(entry.head, entry.wake.mesh);
+                entry.wake.dispose();
+                disposeTree(entry.head);
+                this.torpedoes.delete(id);
+            }
+        }
+    }
+
     updateSplashes(splashes, now) {
         const seen = new Set();
         for (const splash of splashes) {

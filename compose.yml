@@ -52,6 +52,8 @@ services:
       # Presentation settings, off unless set in .env (see "Event mode" in README.md).
       Event__Sea: ${EVENT_SEA:-}
       Event__CountdownSeconds: ${EVENT_COUNTDOWN:-60}
+      # Fog of war, off unless LIMITED_RADAR=true in .env (see "Abilities and radar" in README.md).
+      Game__LimitedRadar: ${LIMITED_RADAR:-false}
     volumes:
       # Read-only: the app can check JWTs but never sees the private key.
       - jwt-public:/keys/public:ro

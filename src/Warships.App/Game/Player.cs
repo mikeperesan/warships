@@ -22,4 +22,15 @@ public class Player(PlayerConnection connection, Team team, ShipClass shipClass)
     public int Victories { get; set; }   // times this player's team was the last one left in its sea
 }
 
-public record Missile(int Id, Player Owner, GeoPoint From, GeoPoint Target, TimeSpan LandsAt);
+public record Missile(int Id, Player Owner, GeoPoint From, GeoPoint Target, TimeSpan LandsAt, bool Heavy);
+
+// A destroyer's torpedo: it runs straight on until it hits an enemy, reaches land, or has
+// gone its full range.
+public class Torpedo(int id, Player owner, GeoPoint position, double heading, double rangeMeters)
+{
+    public int Id { get; } = id;
+    public Player Owner { get; } = owner;
+    public GeoPoint Position { get; set; } = position;
+    public double Heading { get; } = heading;
+    public double RemainingMeters { get; set; } = rangeMeters;
+}

@@ -7,6 +7,11 @@ import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor
 const TICK_MS = 50;
 const THROTTLE_NAMES = ["STOP", "HALF", "FULL"];
 
+// Holding fire sets how far the missile flies: from 5% of gun range up to full range
+// after 2 seconds of holding.
+const CHARGE_MS = 2000;
+const MIN_RANGE_FRACTION = 0.05;
+
 const $ = id => document.getElementById(id);
 const ui = {
     home: $("home"),
@@ -25,6 +30,7 @@ const ui = {
     rudderRight: $("rudder-right"),
     throttleButtons: [...document.querySelectorAll("[data-throttle]")],
     target: $("target"),
+    chargeBar: $("charge-bar"),
     reloadBar: $("reload-bar"),
     fireButton: $("fire-button"),
     hull: $("hull"),
@@ -45,12 +51,15 @@ let lobby = null;
 let battle = null;   // everything about the battle you're in, or null while in port
 const mapCache = new Map();
 
-export function startGame() {
+export function startGame(globe) {
     lobby = new Lobby(ui.lobby, {
         watch: sea => send({ type: "watch", sea }),
         join: (sea, team, ship) => send({ type: "join", sea, team, ship }),
         leave: () => send({ type: "leave" }),
-    });
+    }, globe);
+    if (globe?.seaOutlines) {
+        lobby.setSeaAreas(globe.seaOutlines);
+    }
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     socket = new WebSocket(`${scheme}://${location.host}/ws`);
     socket.addEventListener("message", event => handleMessage(JSON.parse(event.data)));
@@ -111,8 +120,8 @@ async function startBattle(message) {
         teams: {},
         missiles: [],
         splashes: [],
-        aim: null,
-        lookYaw: 0,
+        charge: null,   // when the player started holding fire, or null
+        lookYaw: 0,     // how far the view (and the guns) are turned from the bow, in degrees
         rangeIndex: 1,
         rudder: 0,
         reloadUntil: 0,
@@ -292,7 +301,11 @@ function draw() {
     });
     const splashes = battle.splashes.map(splash => ({ ...splash, at: projection.toKm(splash.at[0], splash.at[1]) }));
 
-    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim: battle.aim });
+    // While fire is held, show where the missile would land if released now.
+    const own = ships.find(ship => ship.own);
+    const aim = own && battle.charge !== null ? landingSpot(own, chargeDistanceKm(now)) : null;
+
+    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim });
     if (viewShip) {
         battle.radar.render({
             now,
@@ -302,7 +315,9 @@ function draw() {
             labelRangeKm: battle.rules.gunRangeMeters / 1000 * 2,
             ships,
             missiles,
-            aim: battle.aim,
+            aim,
+            gunYaw: own ? battle.lookYaw : null,
+            gunRangeKm: battle.rules.gunRangeMeters / 1000,
             splashKm: battle.rules.splashRadiusMeters / 1000,
         });
     }
@@ -326,19 +341,24 @@ function updatePanels(now, ships, viewShip) {
     setText(ui.speed, own ? THROTTLE_NAMES[own.throttle] : "—");
     ui.throttleButtons.forEach(button => button.classList.toggle("active", own?.throttle === Number(button.dataset.throttle)));
 
-    if (battle.aim && own) {
-        const range = distanceKm(own.pos, battle.aim);
-        setText(ui.target, `${String(Math.round(bearing(own.pos, battle.aim))).padStart(3, "0")}° · ${Math.round(range)} km`);
-        ui.target.classList.toggle("warning", range > gunKm);
+    // Guns: the bearing they point, and (while fire is held) how far the missile will fly.
+    const charging = own && battle.charge !== null;
+    if (own) {
+        const gunBearing = String(Math.round(gunBearingOf(own))).padStart(3, "0");
+        setText(ui.target, charging ? `${gunBearing}° · ${Math.round(chargeDistanceKm(now))} km` : `${gunBearing}°`);
     } else {
-        setText(ui.target, "Tap to aim");
-        ui.target.classList.remove("warning");
+        setText(ui.target, "—");
     }
+    const chargeFraction = charging ? (chargeDistanceKm(now) / gunKm - MIN_RANGE_FRACTION) / (1 - MIN_RANGE_FRACTION) : 0;
+    ui.chargeBar.style.width = `${chargeFraction * 100}%`;
 
     const reloadLeft = Math.max(0, battle.reloadUntil - now);
     ui.reloadBar.style.width = `${100 - (reloadLeft / battle.rules.reloadMs) * 100}%`;
-    ui.fireButton.disabled = !own || reloadLeft > 0 || battle.over;
-    setText(ui.fireButton, reloadLeft > 0 ? `Reloading ${(reloadLeft / 1000).toFixed(1)} s` : "FIRE");
+    ui.fireButton.disabled = !own || (reloadLeft > 0 && !charging) || battle.over;
+    setText(ui.fireButton,
+        charging ? "Release to fire"
+            : reloadLeft > 0 ? `Reloading ${(reloadLeft / 1000).toFixed(1)} s`
+                : "Hold to fire");
 
     if (own) {
         setText(ui.hull, "■".repeat(own.health) + "□".repeat(own.maxHealth - own.health));
@@ -402,7 +422,16 @@ function setUpControls() {
     for (const button of ui.throttleButtons) {
         button.addEventListener("click", () => setThrottle(Number(button.dataset.throttle)));
     }
-    ui.fireButton.addEventListener("click", fire);
+    // Fire: hold the button (or Space or F) to set the distance, let go to fire.
+    ui.fireButton.addEventListener("pointerdown", event => {
+        event.preventDefault();
+        ui.fireButton.setPointerCapture(event.pointerId);   // still fires if the finger slides off
+        startCharge();
+    });
+    ui.fireButton.addEventListener("pointerup", releaseCharge);
+    ui.fireButton.addEventListener("pointercancel", cancelCharge);
+    ui.fireButton.addEventListener("contextmenu", event => event.preventDefault());
+    window.addEventListener("blur", cancelCharge);
     ui.rangeDown.addEventListener("click", () => changeRange(-1));
     ui.rangeUp.addEventListener("click", () => changeRange(1));
     ui.lookAhead.addEventListener("click", () => {
@@ -418,7 +447,7 @@ function setUpControls() {
         const x = event.clientX - rect.left;
         const y = event.clientY - rect.top;
         if (battle.radar.isInside(x, y)) {
-            battle.aim = battle.radar.toWorld(x, y);
+            turnGunsToward(battle.radar.toWorld(x, y));
         }
     });
 
@@ -426,7 +455,7 @@ function setUpControls() {
     window.addEventListener("keyup", onKeyUp);
 }
 
-// On the 3D view: a tap aims at that spot on the water. A drag looks around.
+// On the 3D view: a tap turns the view (and guns) toward that spot. A drag looks around.
 function setUpViewPointer() {
     let start = null;
     ui.view.addEventListener("pointerdown", event => {
@@ -447,7 +476,7 @@ function setUpViewPointer() {
         if (start && !start.dragging && battle?.view) {
             const spot = battle.view.pickWater(event.clientX, event.clientY);
             if (spot) {
-                battle.aim = spot;
+                turnGunsToward(spot);
             }
         }
         start = null;
@@ -478,7 +507,7 @@ function onKeyDown(event) {
             break;
         case " ":
         case "f":
-            fire();
+            startCharge();
             break;
         case "[":
         case "-":
@@ -507,6 +536,8 @@ function onKeyUp(event) {
         setRudder(0);
     } else if ((key === "d" || key === "arrowright") && battle.rudder === 1) {
         setRudder(0);
+    } else if (key === " " || key === "f") {
+        releaseCharge();
     }
 }
 
@@ -539,32 +570,74 @@ function changeRange(step) {
     }
 }
 
-// Fires at the aim point, or straight ahead if you haven't aimed. The server limits the
-// shot to gun range and checks the reload, so this only decides where to aim.
-function fire() {
-    if (!battle?.alive || battle.over || !battle.projection) {
+// ---- Aiming and firing ----
+// The guns point where you're looking. The longer you hold fire, the farther the
+// missile flies. Letting go fires it at that spot.
+
+// Your ship's position (in km) and heading right now, or null if it's sunk.
+function ownShipNow(now) {
+    const ship = battle?.ships.get(battle.myShipId);
+    if (!ship || !battle.projection) {
+        return null;
+    }
+    const at = interpolate(ship, now);
+    return { pos: battle.projection.toKm(at.lon, at.lat), heading: at.heading };
+}
+
+function gunBearingOf(own) {
+    return (own.heading + battle.lookYaw + 360) % 360;
+}
+
+// Turn the view, and so the guns, toward a spot on the map.
+function turnGunsToward(spot) {
+    const own = ownShipNow(performance.now());
+    if (own) {
+        battle.lookYaw = ((bearing(own.pos, spot) - own.heading + 540) % 360) - 180;
+    }
+}
+
+function chargeDistanceKm(now) {
+    const fraction = Math.min(1, (now - battle.charge) / CHARGE_MS);
+    const gunKm = battle.rules.gunRangeMeters / 1000;
+    return gunKm * (MIN_RANGE_FRACTION + (1 - MIN_RANGE_FRACTION) * fraction);
+}
+
+// Where a missile lands if it flies `distance` km along the guns' bearing.
+function landingSpot(own, distance) {
+    const radians = (gunBearingOf(own) * Math.PI) / 180;
+    return { x: own.pos.x + Math.sin(radians) * distance, y: own.pos.y + Math.cos(radians) * distance };
+}
+
+function startCharge() {
+    const now = performance.now();
+    if (!battle?.alive || battle.over || battle.charge !== null || now < battle.reloadUntil || !ownShipNow(now)) {
+        return;
+    }
+    battle.charge = now;
+}
+
+function releaseCharge() {
+    if (!battle || battle.charge === null) {
         return;
     }
     const now = performance.now();
-    if (now < battle.reloadUntil) {
+    const distance = chargeDistanceKm(now);
+    battle.charge = null;
+    const own = ownShipNow(now);
+    if (!own || !battle.alive || battle.over) {
         return;
     }
-    const own = battle.ships.get(battle.myShipId);
-    if (!own) {
-        return;
-    }
-    let target = battle.aim;
-    if (!target) {
-        const at = interpolate(own, now);
-        const position = battle.projection.toKm(at.lon, at.lat);
-        const reach = (battle.rules.gunRangeMeters / 1000) * 0.7;
-        const heading = (at.heading * Math.PI) / 180;
-        target = { x: position.x + Math.sin(heading) * reach, y: position.y + Math.cos(heading) * reach };
-    }
+    const target = landingSpot(own, distance);
     const spot = battle.projection.toLonLat(target.x, target.y);
     send({ type: "fire", at: [spot.lon, spot.lat] });
     // Assume it fired. The server's shot message sets the exact reload time.
     battle.reloadUntil = now + battle.rules.reloadMs;
+}
+
+function cancelCharge() {
+    if (battle) {
+        battle.charge = null;
+    }
 }
 
 // ---- Small helpers ----

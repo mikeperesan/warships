@@ -1,6 +1,6 @@
 # Warships
 
-A real-time multiplayer naval game for CSE312. Teams of three captains, one per ship, sail into a real-world sea and fight every other team there. You see the battle from your ship's bridge in 3D and track everyone on radar. The coastlines are real, and so is the distance a missile flies.
+A real-time multiplayer naval game for CSE312. Teams of three captains, one per ship, sail into a real-world sea and fight every other team there. You follow your ship in 3D from just above and behind it, and track everyone on radar. The coastlines are real, and so is the distance a missile flies.
 
 **Deployed app:** https://YOUR-DOMAIN (TODO: replace once deployed)
 
@@ -45,27 +45,32 @@ Plain `docker compose up` doesn't start the bots.
 | `src/Warships.App/Game/` | The game server: seas, teams, ships, missiles, and the 20-per-second game loop. Tuning is in `Balance.cs` |
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
 | `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
-| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `bridge-view.js` (3D view), `radar.js` |
+| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js` |
+| `src/Warships.App/wwwroot/data/world-land.json` | World coastlines for the globe ([Natural Earth](https://www.naturalearthdata.com/) 1:110m land, public domain) |
 | `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
 | `tools/geodata/prepare.sql` | How the map data was made from Natural Earth |
 | `tools/bots/` | Optional practice bots that play over the same WebSocket as a browser |
 
 ## How to play (Objective 3)
 
-1. Log in and pick one of four seas: the Mediterranean, the Caribbean, the North Sea or the South China Sea.
+1. Log in and pick one of four seas: the Mediterranean, the Caribbean, the North Sea or the South China Sea. The globe turns to show each sea as you point at it, and you can also click a sea on the globe.
 2. Join a team in port, or start one. A team has three ships with one captain each, and you pick which:
    - **Battleship:** slow, takes 3 hits.
    - **Destroyer:** medium speed, takes 2 hits.
    - **Patrol boat:** fast, takes 1 hit.
 3. The team sets sail as soon as all three ships have captains, or 60 seconds after its first captain joined. Ships start at random spots, away from other teams.
-4. You're on your ship's bridge, looking out over the bow.
+4. The camera follows your ship from just above and behind it.
    - **Steer:** hold **Port** or **Starboard**, or A/D or the arrow keys.
    - **Speed:** **Stop**, **Half** or **Full**, or W/S.
-   - **Look around:** drag the view. C looks ahead again.
+   - **Look around:** drag the view to swing the camera around your ship, or tap the sea or the radar to look that way. C looks ahead again.
    - Land and the edge of the sea stop your ship. Turn away if you run aground.
-5. **Aim and fire:** tap the sea or the radar to aim, then press **Fire** (or Space). Missiles take 1.5 seconds to land, and every ship within the red circle where one lands takes a hit. Everyone sees that circle, so keep moving, and aim ahead of moving ships. Each ship reloads for 4 seconds. Teammates can't hurt each other.
-6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land. Change its range with − and +, up to the whole sea.
-7. **After sinking:** if your ship sinks, you watch from a teammate's bridge until your whole team is sunk. Then you see your results and go back to port.
+5. **Aim and fire:** your guns point where you're looking, marked by the crosshair.
+   - **Set the distance:** hold Space or F, or the **Fire** button. The longer you hold, the farther the missile flies, up to full range after 2 seconds. A yellow circle shows where it will land.
+   - **Fire:** let go.
+   - **Landing:** missiles take 1.5 seconds to land, and every ship within the red circle where one lands takes a hit. Everyone sees that circle, so keep moving, and aim ahead of moving ships.
+   - Each ship reloads for 4 seconds. Teammates can't hurt each other.
+6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land. A yellow line shows where your guns point. Change its range with − and +, up to the whole sea.
+7. **After sinking:** if your ship sinks, the camera follows a teammate's ship until your whole team is sunk. Then you see your results and go back to port.
 
 How it works:
 
@@ -119,7 +124,7 @@ Notes:
 
 What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 
-- **Real coastlines.** On startup the app loads each sea's water and the land around it into PostGIS from `GeoData/`. We made those files from [Natural Earth](https://www.naturalearthdata.com/) (public domain) with PostGIS too (`tools/geodata/prepare.sql`). That script joins the named parts of each sea, clips and simplifies the coastlines, and subtracts land from the sea, keeping only the largest connected body of water.
+- **Real coastlines.** On startup the app loads each sea's water and the land around it into PostGIS from `GeoData/`. We made those files from [Natural Earth](https://www.naturalearthdata.com/) (public domain) with PostGIS too (`tools/geodata/prepare.sql`). That script joins the named parts of each sea, clips and simplifies the coastlines, and subtracts land from the sea, keeping only the largest connected body of water. The globe on the home page gets each sea's outline from PostGIS too (`/api/seas/outlines`, simplified with `ST_SimplifyPreserveTopology`, with each sea's area from `ST_Area`).
 - **Keeping ships on the water** (every tick, 20 times a second). Before moving any ship, the game loop asks PostGIS, in one query for all moving ships, whether each ship's next position is still on its sea's water. A ship whose next step would hit land or cross the sea's edge stays put and is marked aground. Each sea's water is cut into small pieces (at most 128 points each) with `ST_Subdivide` and indexed with GiST, so `ST_Covers` only tests the one or two pieces under each ship instead of a polygon with thousands of points.
 - **Who a missile hits** (every time one lands). The game loop also writes every ship's position to the `ship_positions` table on every tick, in one batched statement. A landing missile runs `ST_DWithin` on `geography` values to find every ship within the splash radius, measured in real meters on the curved Earth. A GiST spatial index makes this an index lookup instead of checking every ship.
 - **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those.

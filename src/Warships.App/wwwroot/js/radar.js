@@ -1,7 +1,7 @@
 import { forEachPolygon } from "./geo.js";
 
 // The ship's radar: a round scope centered on your ship, with your heading pointing up
-// (the same way you look out of the bridge windows). Shows coastlines, every ship in the
+// (the same way the 3D view faces when you look ahead). Shows coastlines, every ship in the
 // sea, missiles in the air and where they'll land. Tap it to aim.
 export class Radar {
     constructor(canvas, map, projection) {
@@ -75,6 +75,20 @@ export class Radar {
 
         this.drawRings(rangeKm);
         this.drawSweep(now);
+
+        // Where your guns point, out to their range.
+        if (scene.gunYaw !== null && scene.gunYaw !== undefined) {
+            const yaw = (scene.gunYaw * Math.PI) / 180;
+            const length = Math.min(this.radius, scene.gunRangeKm * this.scale);
+            c.beginPath();
+            c.moveTo(this.cx, this.cy);
+            c.lineTo(this.cx + Math.sin(yaw) * length, this.cy - Math.cos(yaw) * length);
+            c.setLineDash([4, 3]);
+            c.strokeStyle = "rgba(255, 224, 102, 0.8)";
+            c.lineWidth = 1.5;
+            c.stroke();
+            c.setLineDash([]);
+        }
 
         for (const missile of missiles) {
             const target = this.toScreen(missile.to);

@@ -1,6 +1,7 @@
 import { BridgeView } from "./bridge-view.js";
 import { Radar } from "./radar.js";
 import { Lobby } from "./lobby.js";
+import { Chat } from "./chat.js";
 import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor } from "./geo.js";
 
 // The server sends the game state 20 times a second. Ships glide between updates.
@@ -47,11 +48,15 @@ const ui = {
     tutorial: $("tutorial"),
     tutorialSteps: $("tutorial-steps"),
     tutorialOk: $("tutorial-ok"),
+    chat: $("chat"),
+    chatHome: $("chat-home"),
+    bridge: document.querySelector("#game .bridge"),
 };
 
 let socket = null;
 let myId = null;
 let lobby = null;
+let chat = null;
 let battle = null;   // everything about the battle you're in, or null while in port
 const mapCache = new Map();
 
@@ -59,14 +64,13 @@ export function startGame(globe) {
     lobby = new Lobby(ui.lobby, {
         watch: sea => send({ type: "watch", sea }),
         join: (sea, team, ship) => send({ type: "join", sea, team, ship }),
-        quickPlay: () => send({ type: "quickPlay" }),
-        leave: () => send({ type: "leave" }),
-        
+        quickPlay: () => send({ type: "quickplay" }),
         leave: () => send({ type: "leave" }),
     }, globe);
     if (globe?.seaOutlines) {
         lobby.setSeaAreas(globe.seaOutlines);
     }
+    chat = new Chat(ui.chat);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     socket = new WebSocket(`${scheme}://${location.host}/ws`);
     socket.addEventListener("message", event => handleMessage(JSON.parse(event.data)));
@@ -144,6 +148,7 @@ async function startBattle(message) {
     ui.results.hidden = true;
     ui.home.hidden = true;
     ui.game.hidden = false;
+    chat.dock(ui.bridge, true);
     showTutorialOnce();
 
     const current = battle;
@@ -175,6 +180,7 @@ function backToPort() {
     ui.tutorial.hidden = true;
     ui.game.hidden = true;
     ui.home.hidden = false;
+    chat.dock(ui.chatHome, false);
 }
 
 // Straight onto a new team, picked the same way as the lobby's Quick Play button.
@@ -556,7 +562,16 @@ function setUpViewPointer() {
 }
 
 function onKeyDown(event) {
+    // Keys typed into the chat are words, not ship controls.
+    if (event.target instanceof Element && event.target.closest("input, textarea")) {
+        return;
+    }
     if (!battle || ui.game.hidden || event.repeat) {
+        return;
+    }
+    // Enter opens the chat. Enter sends the message and Escape closes it again.
+    if (event.key === "Enter" && chat.focus()) {
+        event.preventDefault();
         return;
     }
     switch (event.key.toLowerCase()) {

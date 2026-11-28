@@ -2,7 +2,7 @@
 
 A real-time multiplayer naval game for CSE312. Teams of three captains, one per ship, sail into a real-world sea and fight every other team there. You follow your ship in 3D from just above and behind it, and track everyone on radar. The coastlines are real, and so is the distance a missile flies.
 
-**Deployed app:** https://312warships.me (TODO: replace once deployed)
+**Deployed app:** https://312warships.me
 
 ## Running locally
 
@@ -41,11 +41,12 @@ Plain `docker compose up` doesn't start the bots.
 | `nginx/` | nginx configs. `app-routes.conf` holds the routes both setups share |
 | `db/` | The database image: Postgres 17 plus the PostGIS extension |
 | `src/Warships.Auth/` | The auth server (ASP.NET Core Razor Pages): `/register`, `/login`, `/logout` |
+| `src/Warships.Chat/` | The chat server (ASP.NET Core): a room for each sea and each team, at `/chat/ws` |
 | `src/Warships.App/` | The app (ASP.NET Core) |
 | `src/Warships.App/Game/` | The game server: seas, teams, ships, missiles, and the 20-per-second game loop. Tuning is in `Balance.cs` |
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
 | `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
-| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js` |
+| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js`, `chat.js` |
 | `src/Warships.App/wwwroot/data/world-land.json` | World coastlines for the globe ([Natural Earth](https://www.naturalearthdata.com/) 1:110m land, public domain) |
 | `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
 | `tools/geodata/prepare.sql` | How the map data was made from Natural Earth |
@@ -80,6 +81,15 @@ How it works:
 - **Fair pace in any sea:** speeds and ranges scale with each sea's size, so the small North Sea plays at the same pace as the large South China Sea.
 - **3D scale:** the view is drawn with three.js, in kilometers. Ships are drawn much bigger than real ships so you can spot them tens of kilometers away, and name tags keep the same size at any distance.
 
+## Chat
+
+- **Rooms:** each sea has a room for everyone sailing in it or looking at its teams in port, and each team has a room of its own. Switch between them with the **Team** and **Sea** tabs.
+- **In battle:** press Enter to type, Enter again to send, and Escape to go back to steering. Keys typed into the chat never steer the ship. On a phone, tap **Chat** to open it, and use the quick messages (Follow me, Help!, Nice shot, Good game).
+- **Its own server:** the chat runs in its own container (`src/Warships.Chat`). nginx sends `/chat/` to it, so the page opens a second WebSocket, `/chat/ws`, next to the game's `/ws`.
+- **Who can connect:** like the game, the chat server checks the JWT in the `auth_token` cookie with the auth server's public key, and checks the `Origin` header. Every message is sent under the username in the JWT, never a name from the browser.
+- **Who is in which room:** players never choose a room. Once a second, the chat server asks the app who is on which team and looking at which sea (`/internal/rooms`). The app only answers that on its second port, 8081, which nginx never sends anything to, so browsers can't reach it. A team's room closes when the team is gone.
+- **Limits:** messages are up to 200 characters, and each player can send 5 in a row, then one every 2 seconds. Line breaks become spaces, and characters that reverse the direction of text are removed. Each room keeps its last 30 messages in memory for players who arrive later; chat isn't saved in the database. The page shows messages with `textContent`, never as HTML.
+
 ## How accounts work
 
 - nginx sends `/register`, `/login` and `/logout` to the auth server. Every other request goes to the app, so the app never sees a password.
@@ -97,7 +107,7 @@ The deployed server runs the same containers. nginx serves HTTPS on port 443 and
 3. Install certbot and get a certificate. Nothing may be using port 80 while this runs.
    ```bash
    sudo snap install --classic certbot
-   sudo certbot certonly --standalone -d 312warships.me.example
+   sudo certbot certonly --standalone -d your-domain.example
    ```
 4. Clone the repo. Create `.env` from the example, then fill in `DOMAIN` and `POSTGRES_PASSWORD`.
    ```bash
@@ -119,6 +129,7 @@ For a room full of first-time players, two optional settings in the server's `.e
 - `EVENT_COUNTDOWN`: how many seconds a team waits in port for more captains before it sets sail (normally 60).
 
 For example, `EVENT_SEA=med` and `EVENT_COUNTDOWN=20`, then run the command from step 5 again. Remove both lines (and run it again) to go back to normal play. Quick Play puts each player on the fullest team still in port that has a free ship, or starts a new team, so teams fill up and set sail quickly.
+
 Notes:
 
 - The certificate's private key stays in `/etc/letsencrypt` on the server. Never copy it into the repo.

@@ -19,6 +19,7 @@ public class Player(PlayerConnection connection, Team team, ShipClass shipClass)
     public int ShotsFired { get; set; }
     public int Hits { get; set; }
     public int ShipsSunk { get; set; }
+    public int Victories { get; set; }   // times this player's team was the last one left in its sea
 }
 
 public record Missile(int Id, Player Owner, GeoPoint From, GeoPoint Target, TimeSpan LandsAt);

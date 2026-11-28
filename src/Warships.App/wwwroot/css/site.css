@@ -1224,3 +1224,219 @@ button {
         white-space: normal;
     }
 }
+
+/* ---- Team names (lobby) ---- */
+
+form.team-name-form {
+    flex-direction: row;
+    flex-wrap: wrap;
+    max-width: none;
+    gap: 0.4rem;
+}
+
+.team-name-form input {
+    flex: 1 1 10rem;
+    min-width: 0;
+    font-size: max(16px, 1em);   /* no zoom-in on iPhones */
+}
+
+.team-name-problem {
+    flex-basis: 100%;
+    margin: 0;
+    font-size: 0.85rem;
+}
+
+/* ---- "Your team rules the sea!" (battle) ---- */
+
+.victory {
+    position: absolute;
+    top: 22%;
+    left: 50%;
+    transform: translateX(-50%);
+    display: grid;
+    gap: 0.3rem;
+    width: min(32rem, calc(100% - 24px));
+    padding: 0.9rem 1.2rem;
+    text-align: center;
+    pointer-events: none;
+    background: rgba(6, 20, 31, 0.85);
+    border: 1px solid #ffd666;
+    border-radius: 12px;
+    box-shadow: 0 0 40px rgba(255, 214, 102, 0.35);
+}
+
+.victory strong {
+    color: #ffd666;
+    font-size: clamp(1.2rem, 4vw, 1.9rem);
+    line-height: 1.2;
+    text-wrap: balance;
+}
+
+.victory span {
+    color: var(--muted);
+}
+
+.victory.show {
+    animation: victory-in 0.6s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+
+@keyframes victory-in {
+    from {
+        opacity: 0;
+        transform: translateX(-50%) scale(0.7);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(-50%) scale(1);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .victory.show {
+        animation: none;
+    }
+}
+
+/* ---- Profile page (profile.html) ---- */
+
+main.profile-page {
+    max-width: 48rem;
+}
+
+.profile-header {
+    display: flex;
+    align-items: center;
+    gap: 1.2rem;
+    margin-top: 1rem;
+}
+
+.profile-titles {
+    display: grid;
+    gap: 0.1rem;
+    min-width: 0;
+}
+
+.profile-titles h1 {
+    margin: 0;
+    font-size: clamp(1.6rem, 5vw, 2.3rem);
+    overflow-wrap: anywhere;
+}
+
+.rank-title {
+    color: #ffd666;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-size: 0.85rem;
+}
+
+/* Sleeve stripes: one gold stripe per rank above Ensign. */
+.insignia {
+    display: grid;
+    gap: 4px;
+    flex: none;
+    width: 3.2rem;
+    padding: 0.5rem;
+    background: #0b2438;
+    border: 1px solid var(--panel-border);
+    border-radius: 8px;
+}
+
+.insignia .stripe {
+    height: 5px;
+    border-radius: 2px;
+    background: rgba(255, 214, 102, 0.15);
+}
+
+.insignia .stripe.earned {
+    background: #ffd666;
+}
+
+.rank-progress {
+    display: grid;
+    gap: 0.35rem;
+    margin: 1.2rem 0;
+}
+
+.rank-progress .meter {
+    height: 8px;
+    padding: 0;
+    background: rgba(255, 214, 102, 0.15);
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.rank-progress .meter div {
+    height: 100%;
+    background: #ffd666;
+}
+
+.profile-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    gap: 0.6rem;
+}
+
+.profile-tile {
+    display: grid;
+    gap: 0.2rem;
+    padding: 0.7rem 0.9rem;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+}
+
+.profile-tile strong {
+    font-size: 1.4rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.table-scroll {
+    overflow-x: auto;
+}
+
+.profile-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+.profile-table th,
+.profile-table td {
+    padding: 0.45rem 0.5rem;
+    border-bottom: 1px solid var(--panel-border);
+    text-align: left;
+    white-space: nowrap;
+}
+
+.profile-table th {
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+}
+
+.profile-table .number {
+    text-align: right;
+}
+
+.chip {
+    display: inline-block;
+    padding: 0 0.45rem;
+    border: 1px solid #ffd666;
+    border-radius: 999px;
+    color: #ffd666;
+    font-size: 0.75rem;
+}
+
+.rank-ladder {
+    margin-top: 1.5rem;
+    font-size: 0.85rem;
+}
+
+/* Names on the leaderboard open their profile. */
+.leaderboard-table a {
+    color: inherit;
+    text-decoration-color: var(--panel-border);
+}

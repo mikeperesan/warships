@@ -46,7 +46,7 @@ Plain `docker compose up` doesn't start the bots.
 | `src/Warships.App/Game/` | The game server: seas, teams, ships, missiles, and the 20-per-second game loop. Tuning is in `Balance.cs` |
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
 | `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
-| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js`, `chat.js`, `leaderboard.js` |
+| `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js`, `chat.js`, `leaderboard.js`, `audio.js` (sound effects), `profile.js` and `ranks.js` (profile pages) |
 | `src/Warships.App/wwwroot/screen.html`, `stats.html` | The big screen for a projector and the live stats page (`js/screen.js`, `js/stats.js`, `js/live-stats.js`) |
 | `src/Warships.App/wwwroot/data/world-land.json` | World coastlines for the globe ([Natural Earth](https://www.naturalearthdata.com/) 1:110m land, public domain) |
 | `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
@@ -74,6 +74,8 @@ Plain `docker compose up` doesn't start the bots.
    - Each ship reloads for 4 seconds. Teammates can't hurt each other.
 6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land. A yellow line shows where your guns point. Change its range with − and +, up to the whole sea.
 7. **After sinking:** if your ship sinks, the camera follows a teammate's ship until your whole team is sunk. Then you see your results and go back to port.
+8. **Ruling the sea:** when the last rival team in your sea goes down, every captain there (and the big screen) sees "*Your team* rules the *sea*!", and it counts on your profile. The battle goes on for whoever sails in next.
+9. **Sound:** firing, splashes, hits, sinkings and a horn when you set sail, quieter the farther away they are. They're made in the browser with the Web Audio API, so there are no sound files. Turn sound off with the **Sound** button or M.
 
 How it works:
 
@@ -92,9 +94,12 @@ How it works:
 - **Who is in which room:** players never choose a room. Once a second, the chat server asks the app who is on which team and looking at which sea (`/internal/rooms`). The app only answers that on its second port, 8081, which nginx never sends anything to, so browsers can't reach it. A team's room closes when the team is gone.
 - **Limits:** messages are up to 200 characters, and each player can send 5 in a row, then one every 2 seconds. Line breaks become spaces, and characters that reverse the direction of text are removed. Each room keeps its last 30 messages in memory for players who arrive later; chat isn't saved in the database. The page shows messages with `textContent`, never as HTML.
 
-## Leaderboard
+## Leaderboard, profiles and ranks
 
-The home page shows the best captains of the last 24 hours and of all time, by ships sunk and then hits. It comes from the `lives` table, which gets one row per player per battle (`/api/leaderboard`). Practice bots (named like `nelson_bot417`) are left out.
+- **Leaderboard:** the home page shows the best captains of the last 24 hours and of all time, by ships sunk and then hits. It comes from the `lives` table, which gets one row per player per battle (`/api/leaderboard`). Practice bots (named like `nelson_bot417`) are left out.
+- **Profiles:** click a name on the leaderboard, or your own name at the top of the home page, for that captain's record (`/profile.html`, from `/api/profile/{name}`): battles, ships sunk, hits, missiles fired, seas ruled, favorite ship, and the last 10 battles.
+- **Ranks:** Ensign, Lieutenant, Lieutenant Commander, Commander, Captain, Commodore, Rear Admiral, Admiral. They go up with merit: every ship you sink, plus 3 each time your team rules a sea.
+- **Team names:** the captain who starts a team can name it while it's in port. Names are 2 to 20 letters, digits, spaces, `'`, `.` or `-`, and no two teams in a sea can share one. The server checks this, and every page shows names as text, never as HTML.
 
 ## Big screen and live stats
 

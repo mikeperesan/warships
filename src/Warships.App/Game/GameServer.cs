@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Warships.App.Geo;
 
 namespace Warships.App.Game;
@@ -144,6 +145,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 case "quickplay":
                     _inbox.Enqueue(() => QuickPlay(connection));
                     break;                
+                case "nameteam":
+                    var teamName = message.GetProperty("name").GetString() ?? "";
+                    _inbox.Enqueue(() => NameTeam(connection, teamName));
+                    break;
                 case "spectate":
                     var spectateSea = message.TryGetProperty("sea", out var shown) && shown.ValueKind == JsonValueKind.String
                         ? shown.GetString()
@@ -413,7 +418,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         if (teamId is null)
         {
             var number = sea.NextTeamNumber++;
-            team = new Team(_nextTeamId++, $"Team {number}", number - 1, sea, GameClock.Now + _launchCountdown);
+            team = new Team(_nextTeamId++, $"Team {number}", number - 1, sea, GameClock.Now + _launchCountdown)
+            {
+                FounderId = connection.UserId,
+            };
             sea.Teams.Add(team);
         }
         else
@@ -453,6 +461,39 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
      var shipClass = Balance.Classes.First(c => team is null || !team.Crew.ContainsKey(c.Id));
      Join(connection, sea.Id, team?.Id, shipClass.Id);
  }
+    // The captain who started a team can name it while it's in port. Names are 2 to 20
+    // letters, digits, spaces, apostrophes, periods or hyphens, starting with a letter or
+    // digit, and must differ from every other team's name in the sea. The browser shows
+    // them as text only, never as HTML.
+    private void NameTeam(PlayerConnection connection, string requested)
+    {
+        if (!IsCurrent(connection) || connection.Player?.Team is not { State: TeamState.Forming } team
+            || team.FounderId != connection.UserId)
+        {
+            return;
+        }
+        var name = Regex.Replace(requested.Trim(), @"\s+", " ");
+        string? problem = null;
+        if (!TeamNamePattern.IsMatch(name))
+        {
+            problem = "Team names are 2 to 20 letters, digits, spaces, ' . or -, starting with a letter or digit.";
+        }
+        else if (team.Sea.Teams.Any(other => other != team && string.Equals(other.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            problem = "Another team in this sea already has that name.";
+        }
+        if (problem is not null)
+        {
+            connection.Send(Json(new { type = "teamname", ok = false, problem }));
+            return;
+        }
+        team.Name = name;
+        connection.Send(Json(new { type = "teamname", ok = true }));
+        SendSeaViewToWatchers(team.Sea);
+    }
+
+    private static readonly Regex TeamNamePattern = new(@"^[\p{L}\p{N}][\p{L}\p{N} '.\-]{1,19}\z");
+
     // The event sea if one is set, so a whole audience ends up in the same battle, and
     // otherwise the busiest sea. Used by Quick Play and by big screens.
     private Sea DefaultSea() => _eventSea is not null && _seas.TryGetValue(_eventSea, out var eventSea)
@@ -659,6 +700,19 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             sea.Departures.Add((player.Connection, GameOverMessage(player, now, teamSunk: true)));
             SaveLife(player);
         }
+
+        // That was the last rival: the one team left at sea rules it. Everyone at sea (and
+        // the big screens) hears it with the next state message.
+        var remaining = sea.Teams.Where(t => t.State == TeamState.AtSea).ToList();
+        if (remaining.Count == 1)
+        {
+            var winner = remaining[0];
+            foreach (var player in winner.Crew.Values)
+            {
+                player.Victories++;
+            }
+            sea.Victories.Add(new { team = winner.Id, name = winner.Name, color = winner.Color, sea = sea.Name, defeated = team.Name });
+        }
     }
 
     private void SaveLife(Player player)
@@ -679,6 +733,9 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         var recipients = sea.PlayersAtSea.Select(player => player.Connection).Concat(sea.Spectators).ToList();
         if (recipients.Count == 0 && sea.Departures.Count == 0)
         {
+            // Nobody to tell. Still drop this tick's events, or the next team to sail here
+            // would get old shots, sinkings and victories.
+            ClearEvents(sea);
             return;
         }
 
@@ -720,6 +777,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         {
             message["sunk"] = sea.Sinkings.ToArray();
         }
+        if (sea.Victories.Count > 0)
+        {
+            message["victory"] = sea.Victories[^1];
+        }
 
         var bytes = Json(message);
         foreach (var connection in recipients)
@@ -733,9 +794,15 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             SendLobbyView(connection);
         }
 
+        ClearEvents(sea);
+    }
+
+    private static void ClearEvents(Sea sea)
+    {
         sea.NewShots.Clear();
         sea.Splashes.Clear();
         sea.Sinkings.Clear();
+        sea.Victories.Clear();
         sea.Departures.Clear();
     }
 
@@ -838,6 +905,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             sea = new { id = sea.Id, name = sea.Name },
             myTeam = connection.Player?.Team.Id,
             myShip = connection.Player?.ShipClass.Id,
+            canNameTeam = connection.Player?.Team is { State: TeamState.Forming } myTeam && myTeam.FounderId == connection.UserId,
             atSea = sea.Teams.Where(team => team.State != TeamState.Forming).Sum(team => team.Crew.Count),
             countdownMs = _launchCountdown.TotalMilliseconds,
             classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health, speed = c.SpeedFactor }),
@@ -901,6 +969,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 shipsSunk = player.ShipsSunk,
                 teamShipsSunk = team.Crew.Values.Sum(p => p.ShipsSunk),
                 teamSecondsAtSea = (int)(now - (team.LaunchedAt ?? now)).TotalSeconds,
+                seasRuled = player.Victories,
             },
         });
     }

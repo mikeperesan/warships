@@ -397,3 +397,33 @@ main.stats-page {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
+
+/* "Team Kraken rules the Mediterranean Sea!" across the middle of the map. */
+.screen-victory {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: grid;
+    gap: 0.4rem;
+    width: min(44rem, calc(100% - 3rem));
+    padding: 1.4rem 2rem;
+    text-align: center;
+    pointer-events: none;
+    background: rgba(6, 20, 31, 0.9);
+    border: 2px solid var(--team, #ffd666);
+    border-radius: 16px;
+    box-shadow: 0 0 60px rgba(255, 214, 102, 0.3);
+}
+
+.screen-victory strong {
+    font-size: clamp(1.6rem, 3.5vw, 3rem);
+    line-height: 1.15;
+    color: #ffd666;
+    text-wrap: balance;
+}
+
+.screen-victory span {
+    font-size: 1.2rem;
+    color: var(--muted);
+}

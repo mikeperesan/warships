@@ -25,6 +25,7 @@ public class Sea(string id, string name, double sizeMeters)
     public List<object> NewShots { get; } = [];
     public List<object> Splashes { get; } = [];
     public List<object> Sinkings { get; } = [];
+    public List<object> Victories { get; } = [];   // "Team X rules this sea" announcements
 
     // Players whose team was sunk this tick: they get this tick's state, then their results.
     public List<(PlayerConnection Connection, byte[] GameOver)> Departures { get; } = [];

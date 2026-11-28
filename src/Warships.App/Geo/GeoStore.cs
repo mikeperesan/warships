@@ -85,8 +85,11 @@ public class GeoStore(NpgsqlDataSource db)
                 ships_sunk  INTEGER NOT NULL
             );
             ALTER TABLE lives ADD COLUMN IF NOT EXISTS ship_class TEXT;
+            ALTER TABLE lives ADD COLUMN IF NOT EXISTS victories INTEGER NOT NULL DEFAULT 0;
             -- For the leaderboard's "last 24 hours".
             CREATE INDEX IF NOT EXISTS lives_ended_at_idx ON lives (ended_at);
+            -- For profile pages (names are case-insensitive, like logins).
+            CREATE INDEX IF NOT EXISTS lives_username_idx ON lives (lower(username));
 
             TRUNCATE seas, water_parts, land, ship_positions;
             """);
@@ -340,11 +343,72 @@ public class GeoStore(NpgsqlDataSource db)
         return rows;
     }
 
+    // A captain's profile page: career totals and their last 10 battles, or null if they
+    // have never finished a battle. Plain SQL on the lives table, no PostGIS.
+    public async Task<CaptainProfile?> GetProfileAsync(string username)
+    {
+        await using var connection = await db.OpenConnectionAsync();
+
+        await using var totals = new NpgsqlCommand("""
+            SELECT min(username), count(*)::int,
+                   coalesce(sum(ships_sunk), 0)::int, coalesce(sum(hits), 0)::int,
+                   coalesce(sum(shots_fired), 0)::int, coalesce(sum(victories), 0)::int,
+                   min(started_at),
+                   mode() WITHIN GROUP (ORDER BY ship_class)
+            FROM lives
+            WHERE lower(username) = lower($1)
+            """, connection);
+        totals.Parameters.AddWithValue(username);
+        string name;
+        int battles, sunk, hits, shots, victories;
+        DateTime firstBattle;
+        string? favorite;
+        await using (var reader = await totals.ExecuteReaderAsync())
+        {
+            await reader.ReadAsync();
+            battles = reader.GetInt32(1);
+            if (battles == 0)
+            {
+                return null;
+            }
+            name = reader.GetString(0);
+            (sunk, hits, shots, victories) = (reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5));
+            firstBattle = reader.GetDateTime(6);
+            favorite = reader.IsDBNull(7) ? null : reader.GetString(7);
+        }
+
+        await using var recent = new NpgsqlCommand("""
+            SELECT coalesce(s.name, l.sea_id), l.ship_class, l.ended_at,
+                   extract(epoch FROM l.ended_at - l.started_at)::int,
+                   l.shots_fired, l.hits, l.ships_sunk, l.victories
+            FROM lives l
+            LEFT JOIN seas s ON s.id = l.sea_id
+            WHERE lower(l.username) = lower($1)
+            ORDER BY l.ended_at DESC
+            LIMIT 10
+            """, connection);
+        recent.Parameters.AddWithValue(username);
+        var rows = new List<BattleRow>();
+        await using (var reader = await recent.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                rows.Add(new BattleRow(
+                    reader.GetString(0), ShipName(reader.IsDBNull(1) ? null : reader.GetString(1)), reader.GetDateTime(2),
+                    reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6), reader.GetInt32(7)));
+            }
+        }
+        return new CaptainProfile(name, battles, sunk, hits, shots, victories, firstBattle, ShipName(favorite), rows);
+    }
+
+    private static string? ShipName(string? classId) =>
+        classId is null ? null : Balance.Classes.FirstOrDefault(c => c.Id == classId)?.Name ?? classId;
+
     public async Task SaveLifeAsync(Player player, DateTime endedAt)
     {
         await using var command = db.CreateCommand("""
-            INSERT INTO lives (user_id, username, sea_id, started_at, ended_at, shots_fired, hits, ships_sunk, ship_class)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            INSERT INTO lives (user_id, username, sea_id, started_at, ended_at, shots_fired, hits, ships_sunk, ship_class, victories)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             """);
         command.Parameters.AddWithValue(player.UserId);
         command.Parameters.AddWithValue(player.Username);
@@ -355,6 +419,7 @@ public class GeoStore(NpgsqlDataSource db)
         command.Parameters.AddWithValue(player.Hits);
         command.Parameters.AddWithValue(player.ShipsSunk);
         command.Parameters.AddWithValue(player.ShipClass.Id);
+        command.Parameters.AddWithValue(player.Victories);
         await command.ExecuteNonQueryAsync();
     }
 
@@ -398,3 +463,8 @@ public class GeoStore(NpgsqlDataSource db)
 }
 
 public record LeaderboardRow(string Username, int Sunk, int Hits, int Battles);
+
+public record CaptainProfile(string Username, int Battles, int Sunk, int Hits, int Shots, int Victories,
+    DateTime FirstBattle, string? FavoriteShip, List<BattleRow> Recent);
+
+public record BattleRow(string Sea, string? Ship, DateTime Ended, int Seconds, int Shots, int Hits, int Sunk, int Victories);

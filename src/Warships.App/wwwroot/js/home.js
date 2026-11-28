@@ -1,6 +1,7 @@
 import { startGame } from "./game.js";
 import { Globe } from "./globe.js";
 import { showLeaderboard } from "./leaderboard.js";
+import { meritOf, rankFor } from "./ranks.js";
 
 // The home page: a spinning globe with the four seas, and either the lobby (logged in)
 // or links to log in and register.
@@ -16,7 +17,22 @@ async function start() {
 
     // textContent and createElement never treat the username as HTML.
     if (me.username) {
-        account.append("Captain ", element("strong", me.username), " · ", link("/logout", "Log out"));
+        // Your rank and name, linking to your record. Everyone starts as an Ensign.
+        const title = element("span", "Ensign ");
+        const profile = link("/profile.html", "");
+        profile.append(title, element("strong", me.username));
+        account.append(profile, " · ", link("/logout", "Log out"));
+        const showRank = () => fetch(`/api/profile/${encodeURIComponent(me.username)}`)
+            .then(response => (response.ok ? response.json() : null))
+            .then(record => {
+                if (record?.battles > 0) {
+                    title.textContent = `${rankFor(meritOf(record)).current.title} `;
+                }
+            })
+            .catch(() => {});
+        showRank();
+        // Back from a battle (game.js): the rank may have gone up.
+        window.addEventListener("warships:port", showRank);
         startGame(globe);
     } else {
         const actions = element("div", "", "cta");

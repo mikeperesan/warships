@@ -21,6 +21,9 @@ const ui = {
     stats: $("screen-stats"),
     joinUrl: $("join-url"),
     login: $("screen-login"),
+    victory: $("screen-victory"),
+    victoryTitle: $("screen-victory-title"),
+    victoryDetail: $("screen-victory-detail"),
 };
 
 let socket = null;
@@ -161,6 +164,21 @@ function applyState(message) {
         view.missiles = view.missiles.filter(missile => missile.id !== splash.missile);
         view.splashes.push({ at: splash.at, hit: splash.hits.length > 0, time: now });
     }
+    if (message.victory) {
+        showVictory(message.victory);
+    }
+}
+
+// The last rival team went down: announce the team that rules the sea, for 8 seconds.
+let victoryTimer = null;
+
+function showVictory(victory) {
+    ui.victoryTitle.textContent = `${victory.name} rules the ${victory.sea}!`;
+    ui.victoryDetail.textContent = `${victory.defeated} was the last team to fall.`;
+    ui.victory.hidden = false;
+    ui.victory.style.setProperty("--team", teamColor(victory.color));
+    clearTimeout(victoryTimer);
+    victoryTimer = setTimeout(() => (ui.victory.hidden = true), 8000);
 }
 
 function interpolate(ship, now) {

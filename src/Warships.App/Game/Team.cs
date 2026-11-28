@@ -10,7 +10,8 @@ public enum TeamState
 public class Team(int id, string name, int color, Sea sea, TimeSpan launchAt)
 {
     public int Id { get; } = id;
-    public string Name { get; } = name;
+    public string Name { get; set; } = name;   // its first captain can rename it in port
+    public int FounderId { get; init; }        // the user who started the team
     public int Color { get; } = color;        // index into the browser's team colors
     public Sea Sea { get; } = sea;
     public TimeSpan LaunchAt { get; } = launchAt;

@@ -38,6 +38,8 @@ export function showLeaderboard(section, me) {
     }
 
     load();
+    // Back from a battle (game.js): show the new results right away.
+    window.addEventListener("warships:port", load);
     setInterval(() => {
         // Only while someone can see it: not while a battle covers the page or the tab is hidden.
         if (section.offsetParent !== null && document.visibilityState === "visible") {
@@ -60,9 +62,14 @@ function table(rows, me) {
     rows.forEach((row, i) => {
         const mine = me && row.username.toLowerCase() === me.toLowerCase();
         const tr = element("tr", "", mine ? "me" : "");
+        // The name opens that captain's profile page.
+        const name = element("td", "");
+        const link = element("a", mine ? `${row.username} (you)` : row.username);
+        link.href = `/profile.html?u=${encodeURIComponent(row.username)}`;
+        name.append(link);
         tr.append(
             element("td", String(i + 1), "number"),
-            element("td", mine ? `${row.username} (you)` : row.username),
+            name,
             element("td", row.sunk.toLocaleString(), "number"),
             element("td", row.hits.toLocaleString(), "number"),
             element("td", row.battles.toLocaleString(), "number"));

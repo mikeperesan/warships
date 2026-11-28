@@ -6,7 +6,7 @@ import { teamColor } from "./geo.js";
 export class Lobby {
     constructor(element, actions, globe) {
         this.element = element;
-        this.actions = actions;   // { watch(seaId | null), join(seaId, teamId | null, shipClass), leave() }
+        this.actions = actions;   // { watch(seaId | null), join(seaId, teamId | null, shipClass), quickPlay(), nameTeam(name), leave() }
         this.globe = globe;
         this.countdowns = [];     // { teamId, endsAt, total, text, bar }
         this.shown = null;        // what's on screen, so unchanged updates don't rebuild it
@@ -85,8 +85,18 @@ export class Lobby {
  }
 
     showSea(message) {
-        const { sea, teams, classes, myTeam, myShip, atSea, countdownMs } = message;
+        // Don't rebuild the page under someone typing a team name: show the latest view
+        // as soon as they're done.
+        if (this.nameInput && document.activeElement === this.nameInput) {
+            this.pendingSea = message;
+            return;
+        }
+        const { sea, teams, classes, myTeam, myShip, atSea, countdownMs, canNameTeam } = message;
         const inTeam = myTeam !== null;
+        if (!inTeam) {
+            this.draftName = null;
+            this.lastNameProblem = null;
+        }
         const now = performance.now();
         this.mode = "sea";
         this.globe?.focus(sea.id);
@@ -95,7 +105,7 @@ export class Lobby {
         }
 
         // Countdowns tick on their own, so they don't count as a change.
-        const visible = { sea, myTeam, myShip, atSea, teams: teams.map(({ id, name, crew }) => ({ id, name, crew })) };
+        const visible = { sea, myTeam, myShip, atSea, canNameTeam, teams: teams.map(({ id, name, crew }) => ({ id, name, crew })) };
         if (this.unchanged(visible)) {
             for (const countdown of this.countdowns) {
                 const team = teams.find(t => t.id === countdown.teamId);
@@ -127,6 +137,9 @@ export class Lobby {
                 element("span", "Setting sail when all three ships have captains, or when the countdown ends.", "status"));
             if (mine) {
                 panel.append(this.countdown(mine, countdownMs, now));
+            }
+            if (canNameTeam) {
+                panel.append(this.nameForm());
             }
             const leave = element("button", "Leave team");
             leave.type = "button";
@@ -194,6 +207,59 @@ export class Lobby {
     }
 
     // "Sets sail in 42 s" with a bar that empties as the countdown runs.
+    // The captain who started the team can name it while it's in port. The server checks
+    // the rules and says why if it refuses a name.
+    nameForm() {
+        const form = element("form", "", "team-name-form");
+        const input = document.createElement("input");
+        input.id = "team-name-input";
+        input.maxLength = 20;
+        input.minLength = 2;
+        input.required = true;
+        input.autocomplete = "off";
+        input.placeholder = "Name your team";
+        input.value = this.draftName ?? "";
+        input.setAttribute("aria-label", "Team name");
+        input.addEventListener("input", () => (this.draftName = input.value));
+        // Wait a moment after leaving the box, so a click on "Name team" still lands.
+        input.addEventListener("blur", () => setTimeout(() => this.showPendingSea(), 250));
+        const save = element("button", "Name team");
+        save.type = "submit";
+        this.nameProblem = element("p", this.lastNameProblem ?? "", "error team-name-problem");
+        this.nameProblem.hidden = !this.lastNameProblem;
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            this.actions.nameTeam(input.value);
+            input.blur();
+        });
+        this.nameInput = input;
+        form.append(input, save, this.nameProblem);
+        return form;
+    }
+
+    // The server's answer to a new team name.
+    teamNameResult(result) {
+        this.lastNameProblem = result.ok ? null : result.problem;
+        if (result.ok) {
+            this.draftName = null;
+            if (this.nameInput && document.activeElement !== this.nameInput) {
+                this.nameInput.value = "";
+            }
+        }
+        if (this.nameProblem) {
+            this.nameProblem.textContent = this.lastNameProblem ?? "";
+            this.nameProblem.hidden = !this.lastNameProblem;
+        }
+    }
+
+    showPendingSea() {
+        if (this.pendingSea && document.activeElement !== this.nameInput) {
+            const message = this.pendingSea;
+            this.pendingSea = null;
+            this.showSea(message);
+        }
+    }
+
     countdown(team, countdownMs, now) {
         const wrapper = element("div", "", "countdown");
         const text = element("span", "");

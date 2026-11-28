@@ -134,6 +134,14 @@ app.MapGet("/api/join-qr.svg", (HttpContext context) =>
 app.MapGet("/api/leaderboard", async (string? period, GeoStore geo) =>
     Results.Ok(await geo.GetLeaderboardAsync(period == "day" ? TimeSpan.FromDays(1) : null)));
 
+// A captain's profile page (profile.html): career totals and recent battles, or just
+// { battles: 0 } before their first battle. Usernames are public in the game already.
+// Anything that can't be a username is simply not found.
+app.MapGet("/api/profile/{username}", async (string username, GeoStore geo) =>
+    username.Length is < 3 or > 20
+        ? Results.NotFound()
+        : Results.Ok(await geo.GetProfileAsync(username) ?? (object)new { username, battles = 0 }));
+
 // Objective 4 evidence: how long each kind of PostGIS query takes in the running game.
 app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
 {

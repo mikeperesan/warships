@@ -2,6 +2,7 @@ import { BridgeView } from "./bridge-view.js";
 import { Radar } from "./radar.js";
 import { Lobby } from "./lobby.js";
 import { Chat } from "./chat.js";
+import { setUpAudio, sounds, isMuted, setMuted } from "./audio.js";
 import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor } from "./geo.js";
 
 // The server sends the game state 20 times a second. Ships glide between updates.
@@ -50,6 +51,10 @@ const ui = {
     tutorialOk: $("tutorial-ok"),
     chat: $("chat"),
     chatHome: $("chat-home"),
+    soundToggle: $("sound-toggle"),
+    victory: $("victory"),
+    victoryTitle: $("victory-title"),
+    victoryDetail: $("victory-detail"),
     bridge: document.querySelector("#game .bridge"),
 };
 
@@ -65,12 +70,14 @@ export function startGame(globe) {
         watch: sea => send({ type: "watch", sea }),
         join: (sea, team, ship) => send({ type: "join", sea, team, ship }),
         quickPlay: () => send({ type: "quickplay" }),
+        nameTeam: name => send({ type: "nameteam", name }),
         leave: () => send({ type: "leave" }),
     }, globe);
     if (globe?.seaOutlines) {
         lobby.setSeaAreas(globe.seaOutlines);
     }
     chat = new Chat(ui.chat);
+    setUpAudio();
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     socket = new WebSocket(`${scheme}://${location.host}/ws`);
     socket.addEventListener("message", event => handleMessage(JSON.parse(event.data)));
@@ -112,6 +119,9 @@ function handleMessage(message) {
         case "replaced":
             showNotice("Warships is open in another tab, so this one stopped.");
             break;
+        case "teamname":
+            lobby.teamNameResult(message);
+            break;
     }
 }
 
@@ -150,6 +160,8 @@ async function startBattle(message) {
     ui.game.hidden = false;
     chat.dock(ui.bridge, true);
     keepScreenOn(true);
+    showSoundSetting();
+    sounds.horn(0.7);
     showTutorialOnce();
 
     const current = battle;
@@ -179,10 +191,13 @@ function leaveBattleView() {
 function backToPort() {
     leaveBattleView();
     ui.tutorial.hidden = true;
+    ui.victory.hidden = true;
     ui.game.hidden = true;
     ui.home.hidden = false;
     chat.dock(ui.chatHome, false);
     keepScreenOn(false);
+    // Lets the home page refresh your rank and the leaderboard (home.js, leaderboard.js).
+    window.dispatchEvent(new Event("warships:port"));
 }
 
 // Straight onto a new team, picked the same way as the lobby's Quick Play button.
@@ -257,6 +272,9 @@ function showResults(message) {
         [`Ships ${message.team} sank`, s.teamShipsSunk],
         [`${message.team} at sea`, formatSeconds(s.teamSecondsAtSea)],
     ];
+    if (s.seasRuled > 0) {
+        rows.push(["Times your team ruled the sea", s.seasRuled]);
+    }
     ui.resultsTitle.textContent = message.teamSunk ? `${message.team} was sunk` : "You left the battle";
     ui.stats.replaceChildren(...rows.flatMap(([label, value]) => [element("dt", label), element("dd", String(value))]));
     ui.results.hidden = false;
@@ -304,6 +322,7 @@ function applyState(message) {
 
     for (const shot of message.shots ?? []) {
         battle.missiles.push({ id: shot.id, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
+        soundAt(shot.from, shot.ship === battle.myShipId ? 1 : 0.6, sounds.fire);
         if (shot.ship === battle.myShipId) {
             battle.reloadUntil = now + shot.reloadMs;
         }
@@ -311,6 +330,7 @@ function applyState(message) {
     for (const splash of message.splashes ?? []) {
         battle.missiles = battle.missiles.filter(missile => missile.id !== splash.missile);
         battle.splashes.push({ key: splash.missile, at: splash.at, time: now, hit: splash.hits.length > 0 });
+        soundAt(splash.at, 1, splash.hits.length > 0 ? sounds.hit : sounds.splash);
         if (splash.hits.includes(battle.myShipId)) {
             showFeed("You've been hit!");
             buzz(200);
@@ -320,11 +340,37 @@ function applyState(message) {
         if (sinking.captain === myId) {
             showFeed(`${sinking.byName} sank your ${sinking.shipClass}.`);
             buzz([150, 80, 400]);
+            sounds.sink(1);
         } else if (sinking.by === myId) {
             showFeed(`You sank ${sinking.captainName}'s ${sinking.shipClass}!`);
+            sounds.sink(0.8);
         } else {
             showFeed(`${sinking.byName} sank ${sinking.captainName}'s ${sinking.shipClass}.`);
         }
+    }
+    if (message.victory) {
+        showVictory(message.victory);
+    }
+}
+
+// The last rival team in this sea just went down: one team rules it.
+function showVictory(victory) {
+    const ours = victory.team === battle.team.id;
+    ui.victoryTitle.textContent = ours ? `Your team rules the ${victory.sea}!` : `${victory.name} rules the ${victory.sea}!`;
+    ui.victoryDetail.textContent = `${victory.defeated} was the last team to fall.`;
+    ui.victory.hidden = false;
+    // Restart the banner's entrance even if one is already showing.
+    ui.victory.classList.remove("show");
+    void ui.victory.offsetWidth;
+    ui.victory.classList.add("show");
+    clearTimeout(battle.victoryTimer);
+    battle.victoryTimer = setTimeout(() => (ui.victory.hidden = true), 6000);
+    showFeed(ours ? "Your team rules the sea!" : `${victory.name} rules the sea.`);
+    if (ours) {
+        sounds.fanfare(1);
+        buzz([80, 60, 80, 60, 240]);
+    } else {
+        sounds.horn(0.6);
     }
 }
 
@@ -521,6 +567,10 @@ function setUpControls() {
     ui.backToPort.addEventListener("click", backToPort);
     ui.playAgain.addEventListener("click", playAgain);
     ui.tutorialOk.addEventListener("click", closeTutorial);
+    ui.soundToggle.addEventListener("click", () => {
+        setMuted(!isMuted());
+        showSoundSetting();
+    });
     setUpViewPointer();
     ui.radar.addEventListener("pointerdown", event => {
         if (!battle?.radar) return;
@@ -610,6 +660,10 @@ function onKeyDown(event) {
             break;
         case "c":
             battle.lookYaw = 0;
+            break;
+        case "m":
+            setMuted(!isMuted());
+            showSoundSetting();
             break;
         default:
             return;
@@ -758,6 +812,25 @@ async function keepScreenOn(on) {
 }
 
 document.addEventListener("visibilitychange", () => keepScreenOn(battle !== null && !ui.game.hidden));
+
+// Plays a sound for something that happened at [lon, lat]: full volume at the ship the
+// camera follows, fading to silence at about twice the gun range.
+function soundAt(lonLat, loudness, play) {
+    const listener = battle?.lastViewShip?.pos;
+    if (!listener || !battle.projection || !lonLat) {
+        play(loudness * 0.5);
+        return;
+    }
+    const spot = battle.projection.toKm(lonLat[0], lonLat[1]);
+    const fadeKm = (2 * battle.rules.gunRangeMeters) / 1000;
+    play(loudness * Math.max(0, 1 - distanceKm(listener, spot) / fadeKm));
+}
+
+function showSoundSetting() {
+    const off = isMuted();
+    ui.soundToggle.textContent = off ? "Sound off" : "Sound on";
+    ui.soundToggle.setAttribute("aria-pressed", String(!off));
+}
 
 // A short buzz on phones that can (Android). iPhones ignore it.
 function buzz(pattern) {

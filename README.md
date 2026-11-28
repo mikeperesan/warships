@@ -2,7 +2,7 @@
 
 A real-time multiplayer naval game for CSE312. Teams of three captains, one per ship, sail into a real-world sea and fight every other team there. You follow your ship in 3D from just above and behind it, and track everyone on radar. The coastlines are real, and so is the distance a missile flies.
 
-**Deployed app:** https://YOUR-DOMAIN (TODO: replace once deployed)
+**Deployed app:** https://312warships.me (TODO: replace once deployed)
 
 ## Running locally
 
@@ -97,7 +97,7 @@ The deployed server runs the same containers. nginx serves HTTPS on port 443 and
 3. Install certbot and get a certificate. Nothing may be using port 80 while this runs.
    ```bash
    sudo snap install --classic certbot
-   sudo certbot certonly --standalone -d your-domain.example
+   sudo certbot certonly --standalone -d 312warships.me.example
    ```
 4. Clone the repo. Create `.env` from the example, then fill in `DOMAIN` and `POSTGRES_PASSWORD`.
    ```bash

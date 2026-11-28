@@ -21,16 +21,18 @@ public class UserStore(NpgsqlDataSource db)
         await command.ExecuteNonQueryAsync();
     }
 
-    // Returns false if the username is already taken.
-    public async Task<bool> CreateUserAsync(string username, string password)
+    // Returns the new user's id, or null if the username is already taken.
+    public async Task<int?> CreateUserAsync(string username, string password)
     {
         var passwordHash = BCrypt.Net.BCrypt.HashPassword(password);
 
+        // RETURNING gives back the id of the row just added. When the name is taken,
+        // ON CONFLICT DO NOTHING adds no row, so there's nothing to return (null).
         await using var command = db.CreateCommand(
-            "INSERT INTO users (username, password_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING");
+            "INSERT INTO users (username, password_hash) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING id");
         command.Parameters.AddWithValue(username);
         command.Parameters.AddWithValue(passwordHash);
-        return await command.ExecuteNonQueryAsync() == 1;
+        return await command.ExecuteScalarAsync() as int?;
     }
 
     // Returns the user's id and username (as they registered it) if the password

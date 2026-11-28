@@ -12,8 +12,13 @@ namespace Warships.App.Game;
 // A player's path: browse the seas -> look at one sea's teams -> join a team in port
 // -> the team launches -> captain one ship -> (ship sinks: watch the team) -> the whole
 // team is sunk -> results -> back to that sea's teams.
-public class GameServer(GeoStore geo, ILogger<GameServer> logger)
+public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration config)
 {
+    // Presentation settings, from EVENT_SEA and EVENT_COUNTDOWN in .env (see "Event mode"
+    // in README.md). With an event sea, Quick Play sends everyone into that one sea.
+    private readonly string? _eventSea = config["Event:Sea"] is { Length: > 0 } eventSea ? eventSea : null;
+    private readonly TimeSpan _launchCountdown = TimeSpan.FromSeconds(
+        Math.Clamp(config.GetValue("Event:CountdownSeconds", Balance.LaunchCountdown.TotalSeconds), 5, 300));
     private readonly ConcurrentQueue<Action> _inbox = new();
     private readonly Dictionary<string, Sea> _seas = [];
     private readonly Dictionary<int, PlayerConnection> _connections = [];   // by user id
@@ -111,6 +116,9 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
                     var shipClass = message.GetProperty("ship").GetString() ?? "";
                     _inbox.Enqueue(() => Join(connection, joinSea, teamId, shipClass));
                     break;
+                case "quickplay":
+                    _inbox.Enqueue(() => QuickPlay(connection));
+                    break;                
                 case "leave":
                     _inbox.Enqueue(() => Leave(connection));
                     break;
@@ -365,7 +373,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         if (teamId is null)
         {
             var number = sea.NextTeamNumber++;
-            team = new Team(_nextTeamId++, $"Team {number}", number - 1, sea, GameClock.Now + Balance.LaunchCountdown);
+            team = new Team(_nextTeamId++, $"Team {number}", number - 1, sea, GameClock.Now + _launchCountdown);
             sea.Teams.Add(team);
         }
         else
@@ -383,7 +391,29 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         connection.Watching = sea;
         SendSeaViewToWatchers(sea);
     }
+ // Quick Play: one tap puts you on a team. You go to the event sea if one is set, so a
+ // whole audience ends up in the same battle, and otherwise to the busiest sea. There
+ // you join the team in port with the most captains that still has a free ship, so
+ // teams fill up and set sail quickly. If there's no such team, you start a new one.
+ private void QuickPlay(PlayerConnection connection)
+ {
+     if (!IsCurrent(connection) || connection.Player is not null)
+     {
+         return;
+     }
 
+     var sea = _eventSea is not null && _seas.TryGetValue(_eventSea, out var eventSea)
+         ? eventSea
+         : _seas.Values.OrderByDescending(s => s.Teams.Sum(team => team.Crew.Count)).ThenBy(s => s.Name).First();
+     var team = sea.Teams
+         .Where(t => t.State == TeamState.Forming && !t.IsFull)
+         .OrderByDescending(t => t.Crew.Count)
+         .ThenBy(t => t.LaunchAt)
+         .FirstOrDefault();
+     // The first free ship, in the order battleship, destroyer, patrol boat.
+     var shipClass = Balance.Classes.First(c => team is null || !team.Crew.ContainsKey(c.Id));
+     Join(connection, sea.Id, team?.Id, shipClass.Id);
+ }
     // Leave your team: in port, just step off. At sea (or watching after sinking), your
     // ship leaves the game and you get your results.
     private void Leave(PlayerConnection connection)
@@ -664,6 +694,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
     private byte[] SeasMessage() => Json(new
     {
         type = "seas",
+        eventSea = _eventSea,
         seas = _seas.Values.Select(sea => new
         {
             id = sea.Id,
@@ -673,7 +704,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
         }),
     });
 
-    private static byte[] SeaViewMessage(Sea sea, PlayerConnection connection)
+    private byte[] SeaViewMessage(Sea sea, PlayerConnection connection)
     {
         var now = GameClock.Now;
         return Json(new
@@ -683,7 +714,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             myTeam = connection.Player?.Team.Id,
             myShip = connection.Player?.ShipClass.Id,
             atSea = sea.Teams.Where(team => team.State != TeamState.Forming).Sum(team => team.Crew.Count),
-            countdownMs = Balance.LaunchCountdown.TotalMilliseconds,
+            countdownMs = _launchCountdown.TotalMilliseconds,
             classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health, speed = c.SpeedFactor }),
             teams = sea.Teams.Where(team => team.State == TeamState.Forming).Select(team => new
             {

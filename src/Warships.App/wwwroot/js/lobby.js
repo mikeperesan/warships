@@ -32,11 +32,12 @@ export class Lobby {
         return false;
     }
 
-    showSeas(seas) {
-        if (this.globe) {
-            this.globe.onPick = seaId => this.actions.watch(seaId);
-        }
-        if (this.unchanged({ seas })) {
+ // eventSea: the sea Quick Play sends everyone to on presentation day, or null.
+ showSeas(seas, eventSea) {
+     if (this.globe) {
+         this.globe.onPick = seaId => this.actions.watch(seaId);
+     }
+     if (this.unchanged({ seas, eventSea })) {
             return;
         }
         this.countdowns = [];
@@ -64,11 +65,24 @@ export class Lobby {
             }
             list.append(card);
         }
-        this.element.replaceChildren(
-            element("h2", "Choose a sea"),
-            element("p", "Every team has a battleship, a destroyer and a patrol boat, each with its own captain.", "status"),
-            list);
-    }
+     this.element.replaceChildren(
+         this.quickPlayButton(seas, eventSea),
+         element("h2", "Or choose a sea"),
+         element("p", "Every team has a battleship, a destroyer and a patrol boat, each with its own captain.", "status"),
+         list);
+ }
+
+ // One tap to play: the server picks the sea, the team and a free ship.
+ quickPlayButton(seas, eventSea) {
+     const button = element("button", "", "quick-play");
+     button.type = "button";
+     const where = seas.find(sea => sea.id === eventSea)?.name;
+     button.append(
+         element("strong", "Quick Play"),
+         element("span", where ? `Join the battle in the ${where}` : "Join the busiest battle", "quick-play-where"));
+     button.addEventListener("click", () => this.actions.quickPlay());
+     return button;
+ }
 
     showSea(message) {
         const { sea, teams, classes, myTeam, myShip, atSea, countdownMs } = message;

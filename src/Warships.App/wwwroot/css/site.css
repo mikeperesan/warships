@@ -471,6 +471,11 @@ a.button:hover {
         max-width: min(460px, 75vw);   /* leave room for the sea list on phones */
         margin: 0 auto;
     }
+
+     /* Quick Play and the seas first, so they're on the first screen of a phone. */
+ .lobby {
+     order: -1;
+ }
 }
 
 /* ---- The battle: 3D view on top, console below ---- */
@@ -707,6 +712,91 @@ button.fire:hover:not(:disabled) {
 .results dd {
     margin: 0;
     text-align: right;
+}
+
+.results-buttons {
+ display: flex;
+ gap: 0.6rem;
+}
+
+/* The main action on a screen: Quick Play, Play again, Got it. */
+button.primary,
+button.quick-play {
+ background: #1d7a8c;
+ border-color: var(--accent);
+ font-weight: 700;
+}
+
+button.primary:hover:not(:disabled),
+button.quick-play:hover:not(:disabled) {
+ background: #23909f;
+}
+
+/* ---- Quick Play (lobby) ---- */
+
+button.quick-play {
+ display: grid;
+ gap: 0.15rem;
+ width: 100%;
+ margin-bottom: 1.4rem;
+ padding: 1rem 1.2rem;
+ border-radius: 12px;
+ text-align: left;
+ box-shadow: 0 0 24px rgba(127, 243, 255, 0.18);
+}
+
+button.quick-play strong {
+ font-size: 1.35rem;
+ letter-spacing: 0.03em;
+}
+
+.quick-play-where {
+ color: var(--ink);
+ font-weight: 400;
+ opacity: 0.85;
+}
+
+/* ---- First-battle tutorial ---- */
+
+.tutorial {
+ position: absolute;
+ top: 38%;
+ left: 50%;
+ transform: translate(-50%, -50%);
+ width: min(26rem, calc(100% - 2rem));
+ max-height: calc(100% - 2rem);
+ overflow-y: auto;
+ padding: 1rem 1.3rem 1.2rem;
+ background: rgba(6, 20, 31, 0.95);
+ border: 1px solid var(--accent);
+ border-radius: 12px;
+ box-shadow: 0 0 32px rgba(127, 243, 255, 0.2);
+}
+
+.tutorial h2 {
+ margin: 0 0 0.6rem;
+}
+
+.tutorial ul {
+ display: grid;
+ gap: 0.55rem;
+ margin: 0 0 1rem;
+ padding: 0;
+ list-style: none;
+}
+
+.tutorial li {
+ display: grid;
+ gap: 0.1rem;
+}
+
+.tutorial li strong {
+ color: var(--accent);
+}
+
+.tutorial button {
+ width: 100%;
+ padding: 0.7rem;
 }
 
 /* Phones: radar and helm side by side, weapons and crew below, everything smaller. */

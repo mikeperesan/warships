@@ -96,7 +96,17 @@
         <div id="results" class="results" hidden>
             <h2 id="results-title"></h2>
             <dl id="stats"></dl>
-            <button id="back-to-port" type="button">Back to port</button>
+            <div class="results-buttons">
+                <button id="play-again" class="primary" type="button">Play again</button>
+                <button id="back-to-port" type="button">Back to port</button>
+            </div>
+        </div>
+
+        <!-- Controls, shown at the start of your first battle (see game.js). -->
+        <div id="tutorial" class="tutorial" role="dialog" aria-labelledby="tutorial-title" hidden>
+            <h2 id="tutorial-title">How to sail</h2>
+            <ul id="tutorial-steps"></ul>
+            <button id="tutorial-ok" class="primary" type="button">Got it</button>
         </div>
     </div>
 

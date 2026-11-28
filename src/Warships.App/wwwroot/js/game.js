@@ -43,6 +43,10 @@ const ui = {
     resultsTitle: $("results-title"),
     stats: $("stats"),
     backToPort: $("back-to-port"),
+    playAgain: $("play-again"),
+    tutorial: $("tutorial"),
+    tutorialSteps: $("tutorial-steps"),
+    tutorialOk: $("tutorial-ok"),
 };
 
 let socket = null;
@@ -55,6 +59,9 @@ export function startGame(globe) {
     lobby = new Lobby(ui.lobby, {
         watch: sea => send({ type: "watch", sea }),
         join: (sea, team, ship) => send({ type: "join", sea, team, ship }),
+        quickPlay: () => send({ type: "quickPlay" }),
+        leave: () => send({ type: "leave" }),
+        
         leave: () => send({ type: "leave" }),
     }, globe);
     if (globe?.seaOutlines) {
@@ -80,7 +87,7 @@ function handleMessage(message) {
             myId = message.you;
             break;
         case "seas":
-            lobby.showSeas(message.seas);
+            lobby.showSeas(message.seas, message.eventSea);
             break;
         case "sea":
             lobby.showSea(message);
@@ -137,6 +144,7 @@ async function startBattle(message) {
     ui.results.hidden = true;
     ui.home.hidden = true;
     ui.game.hidden = false;
+    showTutorialOnce();
 
     const current = battle;
     const map = await loadMap(message.sea.id);
@@ -164,8 +172,70 @@ function leaveBattleView() {
 
 function backToPort() {
     leaveBattleView();
+    ui.tutorial.hidden = true;
     ui.game.hidden = true;
     ui.home.hidden = false;
+}
+
+// Straight onto a new team, picked the same way as the lobby's Quick Play button.
+function playAgain() {
+    backToPort();
+    send({ type: "quickplay" });
+}
+
+// ---- First-battle tutorial ----
+// Shown at the start of your first battle in this browser. Phones get touch controls,
+// computers get keys.
+
+const TUTORIAL_KEY = "warships.tutorialSeen";
+
+function showTutorialOnce() {
+    if (readStorage(TUTORIAL_KEY)) {
+        return;
+    }
+    const touch = matchMedia("(pointer: coarse)").matches;
+    const steps = touch
+        ? [
+            ["Steer", "Hold ◀ Port or Starboard ▶."],
+            ["Speed", "Tap Stop, Half or Full."],
+            ["Aim", "Drag the view, or tap the sea or the radar. Your guns point where you look."],
+            ["Fire", "Hold the red button. The longer you hold, the farther it flies. Let go to fire."],
+        ]
+        : [
+            ["Steer", "Hold A or D, or the ◀ Port and Starboard ▶ buttons."],
+            ["Speed", "W and S change speed: Stop, Half, Full."],
+            ["Aim", "Drag the view, or click the sea or the radar. Your guns point where you look."],
+            ["Fire", "Hold Space. The longer you hold, the farther it flies. Let go to fire."],
+        ];
+    steps.push(["Safe start", "Nobody can hit you for the first few seconds, unless you fire first."]);
+    ui.tutorialSteps.replaceChildren(...steps.map(([title, text]) => {
+        const item = element("li", "");
+        item.append(element("strong", title), element("span", text));
+        return item;
+    }));
+    ui.tutorial.hidden = false;
+}
+
+function closeTutorial() {
+    ui.tutorial.hidden = true;
+    writeStorage(TUTORIAL_KEY, "1");
+}
+
+// Saved settings are a convenience: private windows can refuse them, so never fail.
+function readStorage(key) {
+    try {
+        return localStorage.getItem(key);
+    } catch {
+        return null;
+    }
+}
+
+function writeStorage(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // Ignore: the tutorial just shows again next time.
+    }
 }
 
 function showResults(message) {
@@ -439,7 +509,8 @@ function setUpControls() {
     });
     ui.leaveButton.addEventListener("click", () => send({ type: "leave" }));
     ui.backToPort.addEventListener("click", backToPort);
-
+    ui.playAgain.addEventListener("click", playAgain);
+    ui.tutorialOk.addEventListener("click", closeTutorial);
     setUpViewPointer();
     ui.radar.addEventListener("pointerdown", event => {
         if (!battle?.radar) return;
@@ -555,12 +626,19 @@ function setRudder(direction) {
 
 function setThrottle(level) {
     if (battle?.alive) {
+        battle.throttleRequest = { level, at: performance.now() };
         send({ type: "throttle", level });
     }
 }
 
-// The throttle the server last confirmed for your ship.
+// The throttle you asked for in the last second, which the server may not have
+// confirmed yet, so pressing W twice quickly goes from STOP to FULL. Otherwise the
+// throttle the server last confirmed for your ship.
 function currentThrottle() {
+    const request = battle?.throttleRequest;
+    if (request && performance.now() - request.at < 1000) {
+        return request.level;
+    }
     return battle?.ships.get(battle.myShipId)?.throttle ?? 0;
 }
 

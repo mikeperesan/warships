@@ -111,6 +111,14 @@ The deployed server runs the same containers. nginx serves HTTPS on port 443 and
 
 To deploy new commits, run `git pull`, then the command from step 5 again.
 
+### Event mode (presentation day)
+
+For a room full of first-time players, two optional settings in the server's `.env` put everyone into one battle:
+
+- `EVENT_SEA`: the sea every **Quick Play** goes to: `med`, `caribbean`, `north` or `scs`. Without it, Quick Play picks the busiest sea.
+- `EVENT_COUNTDOWN`: how many seconds a team waits in port for more captains before it sets sail (normally 60).
+
+For example, `EVENT_SEA=med` and `EVENT_COUNTDOWN=20`, then run the command from step 5 again. Remove both lines (and run it again) to go back to normal play. Quick Play puts each player on the fullest team still in port that has a free ship, or starts a new team, so teams fill up and set sail quickly.
 Notes:
 
 - The certificate's private key stays in `/etc/letsencrypt` on the server. Never copy it into the repo.

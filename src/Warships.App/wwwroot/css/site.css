@@ -853,3 +853,116 @@ button.quick-play strong {
         font-size: 0.85rem;
     }
 }
+
+/* ---- Chat (js/chat.js): under the lobby in port, over the 3D view at sea ---- */
+
+.chat {
+    display: flex;
+    flex-direction: column;
+    margin: 1.5rem 0;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    font-size: 0.9rem;
+}
+
+.chat-header {
+    display: flex;
+    gap: 0.35rem;
+    padding: 0.4rem;
+}
+
+.chat-header button {
+    padding: 0.25rem 0.7rem;
+}
+
+.chat-toggle {
+    margin-left: auto;
+}
+
+.chat-messages {
+    height: 9rem;
+    margin: 0;
+    padding: 0.3rem 0.7rem;
+    overflow-y: auto;
+    overflow-wrap: anywhere;   /* a long word can't push the chat wider */
+    list-style: none;
+    border-top: 1px solid var(--panel-border);
+}
+
+.chat-messages li {
+    margin: 0.2rem 0;
+}
+
+.chat-messages strong {
+    margin-right: 0.4rem;
+    color: var(--accent);
+}
+
+.chat-messages .mine strong {
+    color: var(--friendly);
+}
+
+.chat-messages .chat-empty {
+    color: var(--muted);
+    font-style: italic;
+}
+
+.chat-notice {
+    margin: 0.2rem 0.7rem;
+    color: #ffdd57;
+}
+
+.chat-quick {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    padding: 0.3rem 0.7rem 0;
+}
+
+.chat-quick button {
+    padding: 0.2rem 0.55rem;
+    font-size: 0.8rem;
+}
+
+form.chat-form {
+    flex-direction: row;
+    max-width: none;
+    gap: 0.4rem;
+    padding: 0.4rem 0.7rem 0.6rem;
+}
+
+.chat-form input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* At sea: a small window in the bottom-left corner of the 3D view. */
+.chat.in-battle {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    width: min(22rem, calc(100% - 24px));
+    margin: 0;
+    background: rgba(6, 20, 31, 0.8);
+}
+
+.chat.in-battle.collapsed {
+    width: auto;
+}
+
+.chat.in-battle .chat-messages {
+    height: 7rem;
+}
+
+@media (max-width: 760px) {
+    .chat.in-battle {
+        left: 8px;
+        bottom: 8px;
+        width: calc(100% - 16px);
+    }
+
+    .chat.in-battle .chat-messages {
+        height: 4.5rem;
+    }
+}

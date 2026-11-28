@@ -140,6 +140,13 @@ app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
     },
 }));
 
+// For the chat server only (src/Warships.Chat): who is looking at which sea and who is
+// on which team. The app answers it only on its second port, 8081, which nginx never
+// sends anything to, so no browser can reach it. (It checks the port the request came in
+// on, not the Host header: a browser can put anything in its Host header.)
+app.MapGet("/internal/rooms", async (HttpContext context, GameServer game) =>
+    context.Connection.LocalPort == 8081 ? Results.Ok(await game.GetChatRoomsAsync()) : Results.NotFound());
+
 // Reports whether the app can reach the database.
 app.MapGet("/health", async (NpgsqlDataSource db) =>
 {

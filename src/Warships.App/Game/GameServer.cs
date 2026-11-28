@@ -35,6 +35,31 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
     // How long each tick takes. It has 50 ms before the next one is due.
     public QueryTimer TickTimes { get; } = new();
 
+    // A random id for this run of the game. Team ids start again from 1 when the app
+    // restarts, so the chat server uses this to keep a new Team 1 out of an old one's chat.
+    private readonly string _runId = Guid.NewGuid().ToString("N");
+
+    // For the chat server (src/Warships.Chat): everyone looking at a sea or on a team, and
+    // where. Game state is only read on the game loop, so this asks the loop through _inbox.
+    public Task<ChatRooms> GetChatRoomsAsync()
+    {
+        var answer = new TaskCompletionSource<ChatRooms>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _inbox.Enqueue(() =>
+        {
+            var members = new List<ChatRoomMember>();
+            foreach (var connection in _connections.Values)
+            {
+                var team = connection.Player?.Team;
+                if ((team?.Sea ?? connection.Watching) is { } sea)
+                {
+                    members.Add(new ChatRoomMember(connection.UserId, sea.Id, sea.Name, team?.Id, team?.Name));
+                }
+            }
+            answer.TrySetResult(new ChatRooms(_runId, members));
+        });
+        return answer.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     public async Task LoadSeasAsync()
     {
         foreach (var sea in await geo.LoadSeasAsync())
@@ -804,3 +829,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         });
     }
 }
+
+// What GetChatRoomsAsync reports to the chat server.
+public record ChatRooms(string Game, List<ChatRoomMember> Members);
+
+public record ChatRoomMember(int UserId, string SeaId, string SeaName, int? TeamId, string? TeamName);

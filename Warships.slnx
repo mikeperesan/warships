@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/Warships.App/Warships.App.csproj" />
   <Project Path="src/Warships.Auth/Warships.Auth.csproj" />
+  <Project Path="src/Warships.Chat/Warships.Chat.csproj" />
   <Project Path="tools/bots/Warships.Bots.csproj" />
 </Solution>

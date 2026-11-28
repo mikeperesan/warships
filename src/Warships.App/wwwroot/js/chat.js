@@ -32,8 +32,9 @@ export class Chat {
         container.append(this.element);
         this.inBattle = inBattle;
         this.element.classList.toggle("in-battle", inBattle);
-        // On a phone the open chat would cover too much of the sea, so it starts closed.
-        this.setCollapsed(inBattle && matchMedia("(max-width: 760px)").matches);
+        // On a phone (upright or sideways) the open chat would cover too much of the sea,
+        // so it starts closed.
+        this.setCollapsed(inBattle && matchMedia("(max-width: 760px), (max-height: 560px)").matches);
     }
 
     // Enter in battle: open the chat and start typing.

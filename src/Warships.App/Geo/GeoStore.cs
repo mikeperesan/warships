@@ -85,6 +85,8 @@ public class GeoStore(NpgsqlDataSource db)
                 ships_sunk  INTEGER NOT NULL
             );
             ALTER TABLE lives ADD COLUMN IF NOT EXISTS ship_class TEXT;
+            -- For the leaderboard's "last 24 hours".
+            CREATE INDEX IF NOT EXISTS lives_ended_at_idx ON lives (ended_at);
 
             TRUNCATE seas, water_parts, land, ship_positions;
             """);
@@ -310,6 +312,34 @@ public class GeoStore(NpgsqlDataSource db)
         return ids;
     });
 
+    // The home page's leaderboard: the 10 best captains by ships sunk (then hits), over
+    // battles that ended within the given time, or all of them. Plain SQL, no PostGIS.
+    // Practice bots (tools/bots, named like "nelson_bot417") are left out: it's for people.
+    public async Task<List<LeaderboardRow>> GetLeaderboardAsync(TimeSpan? within)
+    {
+        await using var command = db.CreateCommand("""
+            SELECT min(username) AS username,
+                   sum(ships_sunk)::int AS sunk,
+                   sum(hits)::int AS hits,
+                   count(*)::int AS battles
+            FROM lives
+            WHERE ended_at >= $1
+              AND username !~ '_bot[0-9]+$'
+            GROUP BY user_id
+            ORDER BY sunk DESC, hits DESC, battles, username
+            LIMIT 10
+            """);
+        command.Parameters.AddWithValue(within is { } span ? DateTime.UtcNow - span : DateTime.UnixEpoch);
+
+        var rows = new List<LeaderboardRow>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            rows.Add(new LeaderboardRow(reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3)));
+        }
+        return rows;
+    }
+
     public async Task SaveLifeAsync(Player player, DateTime endedAt)
     {
         await using var command = db.CreateCommand("""
@@ -366,3 +396,5 @@ public class GeoStore(NpgsqlDataSource db)
         await command.ExecuteNonQueryAsync();
     }
 }
+
+public record LeaderboardRow(string Username, int Sunk, int Hits, int Battles);

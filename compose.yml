@@ -3,7 +3,9 @@
 
 # Used by every service that talks to Postgres. Each connection costs the database memory,
 # so each service keeps at most 20. (GSS is Kerberos, which we don't use.)
-x-db-connection: &db-connection "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local};Maximum Pool Size=20;Gss Encryption Mode=Disable"
+# jit=off: Postgres compiles queries it thinks are expensive to machine code first. It
+# misjudged the spawn query that way and spent ~200 ms compiling a ~5 ms query each launch.
+x-db-connection: &db-connection "Host=db;Database=warships;Username=warships;Password=${POSTGRES_PASSWORD:-warships-local};Maximum Pool Size=20;Gss Encryption Mode=Disable;Options=-c jit=off"
 
 services:
   nginx:

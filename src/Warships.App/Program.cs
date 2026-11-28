@@ -129,6 +129,11 @@ app.MapGet("/api/seas/{id}/map", async (string id, GeoStore geo) =>
 app.MapGet("/api/join-qr.svg", (HttpContext context) =>
     Results.Text(JoinQr.Svg($"{context.Request.Scheme}://{context.Request.Host}/"), "image/svg+xml"));
 
+// The home page's leaderboard: the best captains of the last 24 hours ("day"), or of
+// all time. Usernames are already public in the game, so no login is needed to see it.
+app.MapGet("/api/leaderboard", async (string? period, GeoStore geo) =>
+    Results.Ok(await geo.GetLeaderboardAsync(period == "day" ? TimeSpan.FromDays(1) : null)));
+
 // Objective 4 evidence: how long each kind of PostGIS query takes in the running game.
 app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
 {

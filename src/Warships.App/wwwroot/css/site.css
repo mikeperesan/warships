@@ -966,3 +966,261 @@ form.chat-form {
         height: 4.5rem;
     }
 }
+
+/* ---- Phones: touch details ---- */
+
+/* Tapping buttons quickly (Stop, Half, Full...) never zooms the page. */
+button {
+    touch-action: manipulation;
+}
+
+/* Holding a control never selects its text or opens the long-press menu (Safari needs
+   the -webkit- versions). */
+.console {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
+/* A thumb that wobbles while holding a rudder button mustn't scroll the console instead,
+   which would let go of the rudder. */
+#rudder-left,
+#rudder-right {
+    touch-action: none;
+}
+
+/* iPhones zoom the whole page into any text box under 16px when you tap it. */
+.chat-form input {
+    font-size: max(16px, 1em);
+}
+
+/* ---- Phones held sideways: steering and radar on the left, weapons and crew on the
+   right, and the 3D view in the middle at full height. One thumb on each side. ---- */
+@media (orientation: landscape) and (max-height: 560px) {
+    #game {
+        display: grid;
+        grid-template-columns: minmax(140px, 23vw) minmax(0, 1fr) minmax(140px, 23vw);
+        grid-template-rows: auto minmax(0, 1fr);
+        grid-template-areas:
+            "helm bridge weapons"
+            "radar bridge crew";
+        gap: 6px;
+        padding: 6px;
+    }
+
+    /* The console's panels sit straight in the grid around the 3D view. */
+    .console {
+        display: contents;
+    }
+
+    .bridge {
+        grid-area: bridge;
+        min-height: 0;
+        border-radius: 6px;
+        overflow: hidden;
+    }
+
+    .helm {
+        grid-area: helm;
+    }
+
+    .weapons {
+        grid-area: weapons;
+    }
+
+    .radar-panel {
+        grid-area: radar;
+        min-height: 0;
+    }
+
+    .crew-panel {
+        grid-area: crew;
+        min-height: 0;
+        overflow-y: auto;
+    }
+
+    .panel {
+        gap: 0.3rem;
+        padding: 0.35rem;
+    }
+
+    /* The radar fills whatever height is left; it draws a circle that fits. */
+    #radar {
+        flex: 1 1 0;
+        min-height: 0;
+        aspect-ratio: auto;
+    }
+
+    .console button {
+        padding: 0.35rem 0.3rem;
+        font-size: 0.85rem;
+    }
+
+    #rudder-left,
+    #rudder-right {
+        padding: 0.55rem 0.3rem;
+        font-size: 1.1rem;
+    }
+
+    .console button.fire {
+        padding: 0.7rem 0.3rem;
+    }
+
+    .word {
+        display: none;   /* just the arrows on the rudder buttons */
+    }
+
+    .readout {
+        font-size: 0.85rem;
+    }
+
+    .label {
+        font-size: 0.65rem;
+    }
+
+    #crew {
+        margin: 0;
+        padding-left: 0.8rem;
+        font-size: 0.75rem;
+    }
+
+    .bridge-top {
+        top: 8px;
+        left: 10px;
+        right: 10px;
+        font-size: 0.85rem;
+    }
+
+    .chat.in-battle {
+        left: 8px;
+        bottom: 8px;
+        width: calc(100% - 16px);
+    }
+
+    .chat.in-battle .chat-messages {
+        height: 3.5rem;
+    }
+
+    /* The tutorial and results cards: centered, tighter, and scrolling inside if they're
+       still taller than the screen, so their buttons are always reachable. */
+    .tutorial,
+    .results {
+        top: 50%;
+        max-height: calc(100% - 12px);
+        overflow-y: auto;
+        padding: 0.6rem 1rem;
+    }
+
+    .tutorial h2,
+    .results h2 {
+        margin: 0 0 0.3rem;
+        font-size: 1.1rem;
+    }
+
+    .tutorial ul {
+        gap: 0.3rem;
+        margin-bottom: 0.6rem;
+    }
+
+    .tutorial li {
+        display: block;   /* the step's name and its text on one line */
+    }
+
+    .tutorial li strong {
+        margin-right: 0.4rem;
+    }
+
+    .results dl {
+        gap: 0.1rem 1rem;
+        margin: 0.3rem 0 0.6rem;
+    }
+}
+
+/* ---- Leaderboard (js/leaderboard.js) ---- */
+
+.leaderboard {
+    margin: 2rem 0;
+    padding: 0.8rem 1.1rem 1rem;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+}
+
+.leaderboard-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.leaderboard-header h2 {
+    margin: 0;
+}
+
+.leaderboard-tabs {
+    display: flex;
+    gap: 0.35rem;
+}
+
+.leaderboard-tabs button {
+    padding: 0.25rem 0.7rem;
+    font-size: 0.85rem;
+}
+
+.leaderboard-table {
+    width: 100%;
+    margin-top: 0.6rem;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+.leaderboard-table th,
+.leaderboard-table td {
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid var(--panel-border);
+    text-align: left;
+}
+
+.leaderboard-table th {
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.leaderboard-table .number {
+    text-align: right;
+    white-space: nowrap;
+}
+
+.leaderboard-table tr.me td {
+    color: var(--friendly);
+    font-weight: 600;
+}
+
+.leaderboard-table td:nth-child(2) {
+    overflow-wrap: break-word;   /* names stay whole unless one can't fit at all */
+}
+
+/* Narrow phones: no room for the Battles column, and the headings may wrap. */
+@media (max-width: 480px) {
+    .leaderboard-table {
+        font-size: 0.9rem;
+    }
+
+    .leaderboard-table th:nth-child(5),
+    .leaderboard-table td:nth-child(5) {
+        display: none;
+    }
+
+    .leaderboard-table th,
+    .leaderboard-table td {
+        padding: 0.4rem 0.3rem;
+    }
+
+    .leaderboard-table th.number {
+        white-space: normal;
+    }
+}

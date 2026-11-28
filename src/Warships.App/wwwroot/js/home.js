@@ -1,5 +1,6 @@
 import { startGame } from "./game.js";
 import { Globe } from "./globe.js";
+import { showLeaderboard } from "./leaderboard.js";
 
 // The home page: a spinning globe with the four seas, and either the lobby (logged in)
 // or links to log in and register.
@@ -11,6 +12,7 @@ async function start() {
     // The login token is in an HttpOnly cookie that this script can't read, so ask the app.
     const response = await fetch("/api/me");
     const me = await response.json();
+    showLeaderboard(document.getElementById("leaderboard"), me.username);
 
     // textContent and createElement never treat the username as HTML.
     if (me.username) {

@@ -149,6 +149,7 @@ async function startBattle(message) {
     ui.home.hidden = true;
     ui.game.hidden = false;
     chat.dock(ui.bridge, true);
+    keepScreenOn(true);
     showTutorialOnce();
 
     const current = battle;
@@ -181,6 +182,7 @@ function backToPort() {
     ui.game.hidden = true;
     ui.home.hidden = false;
     chat.dock(ui.chatHome, false);
+    keepScreenOn(false);
 }
 
 // Straight onto a new team, picked the same way as the lobby's Quick Play button.
@@ -311,11 +313,13 @@ function applyState(message) {
         battle.splashes.push({ key: splash.missile, at: splash.at, time: now, hit: splash.hits.length > 0 });
         if (splash.hits.includes(battle.myShipId)) {
             showFeed("You've been hit!");
+            buzz(200);
         }
     }
     for (const sinking of message.sunk ?? []) {
         if (sinking.captain === myId) {
             showFeed(`${sinking.byName} sank your ${sinking.shipClass}.`);
+            buzz([150, 80, 400]);
         } else if (sinking.by === myId) {
             showFeed(`You sank ${sinking.captainName}'s ${sinking.shipClass}!`);
         } else {
@@ -734,6 +738,31 @@ function cancelCharge() {
 }
 
 // ---- Small helpers ----
+
+// Keeps a phone's screen on during a battle, where the browser allows it. After sinking
+// you only watch, and a phone that locks itself would drop the game. The browser lets go
+// of the lock whenever the tab is hidden, so ask again when it's back.
+let wakeLock = null;
+
+async function keepScreenOn(on) {
+    try {
+        if (on && !wakeLock && document.visibilityState === "visible" && navigator.wakeLock) {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeLock.addEventListener("release", () => (wakeLock = null));
+        } else if (!on && wakeLock) {
+            await wakeLock.release();
+        }
+    } catch {
+        // Not allowed (battery saver, or an old browser): the screen dims as usual.
+    }
+}
+
+document.addEventListener("visibilitychange", () => keepScreenOn(battle !== null && !ui.game.hidden));
+
+// A short buzz on phones that can (Android). iPhones ignore it.
+function buzz(pattern) {
+    navigator.vibrate?.(pattern);
+}
 
 function showFeed(text) {
     const line = element("div", text);

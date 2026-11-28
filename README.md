@@ -160,17 +160,21 @@ What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 - **Real coastlines.** On startup the app loads each sea's water and the land around it into PostGIS from `GeoData/`. We made those files from [Natural Earth](https://www.naturalearthdata.com/) (public domain) with PostGIS too (`tools/geodata/prepare.sql`). That script joins the named parts of each sea, clips and simplifies the coastlines, and subtracts land from the sea, keeping only the largest connected body of water. The globe on the home page gets each sea's outline from PostGIS too (`/api/seas/outlines`, simplified with `ST_SimplifyPreserveTopology`, with each sea's area from `ST_Area`).
 - **Keeping ships on the water** (every tick, 20 times a second). Before moving any ship, the game loop asks PostGIS, in one query for all moving ships, whether each ship's next position is still on its sea's water. A ship whose next step would hit land or cross the sea's edge stays put and is marked aground. Each sea's water is cut into small pieces (at most 128 points each) with `ST_Subdivide` and indexed with GiST, so `ST_Covers` only tests the one or two pieces under each ship instead of a polygon with thousands of points.
 - **Who a missile hits** (every time one lands). The game loop also writes every ship's position to the `ship_positions` table on every tick, in one batched statement. A landing missile runs `ST_DWithin` on `geography` values to find every ship within the splash radius, measured in real meters on the curved Earth. A GiST spatial index makes this an index lookup instead of checking every ship.
-- **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those. The app's database connections turn off Postgres's JIT compiler (`Options=-c jit=off` in `compose.yml`): it judged this query expensive and spent about 200 ms compiling it to machine code on every launch, for a query that takes 2–15 ms.
+- **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those. The app's database connections turn off Postgres's JIT compiler (`Options=-c jit=off` in `compose.yml`): it judged this query expensive and spent about 200 ms compiling it to machine code on every launch, far longer than the query itself takes to run.
 - **Fair rules on any sea.** Each sea's size (the square root of `ST_Area` of its water, in square meters) scales ship speed, gun range and splash radius.
 
-**Evidence:** `/api/stats` reports live timings for each kind of query, and `/stats.html` shows them as they change. In a test with 42 simulated captains (14 teams) fighting in the Mediterranean:
+**Evidence:** `/api/stats` reports live timings for each kind of query, and `/stats.html` shows them as they change. We load-tested the deployed server (a DigitalOcean droplet with 2 GB of RAM) with practice bots fighting in the Mediterranean, adding captains in steps:
 
-| | Average |
-| --- | --- |
-| Whole game tick (budget: 50 ms) | 2.9 ms |
-| Water check for every moving ship (each tick) | 1.9 ms |
-| Writing every ship's position (each tick) | 1.1 ms |
-| Splash query (each landing missile) | 0.4 ms |
-| Spawn query (each team launch) | 16 ms |
+| | 30 captains | 60 captains | 100 captains |
+| --- | --- | --- | --- |
+| Ships at sea at once | 17 | 36 | 57 |
+| Whole game tick (budget: 50 ms) | 6.4 ms | 9.1 ms | 11.7 ms |
+| Slowest 5% of ticks | 9.5 ms | 20 ms | 17 ms |
+| Water check for every moving ship (each tick) | 4.0 ms | 5.9 ms | 7.2 ms |
+| Writing every ship's position (each tick) | 1.9 ms | 2.6 ms | 3.1 ms |
+| Splash query (each landing missile) | 0.9 ms | 0.9 ms | 0.9 ms |
+| Spawn query (each team launch) | 33 ms | 45 ms | 69 ms |
 
-The server dropped no messages. Ships sailed at land ran aground on the water, and every ship checked in `ship_positions` was on water.
+Each number is the median of the 2-second averages the server reported during that step (the slowest-5% row is their 95th percentile). No 2-second stretch went over the 50 ms budget, and the server dropped no messages. Before we turned off Postgres's JIT compiler, the same test at 100 captains had ticks of up to 93 ms and spawn queries of over a second.
+
+Ships sailed at land ran aground on the water, and every ship checked in `ship_positions` was on water.

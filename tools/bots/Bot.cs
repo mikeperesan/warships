@@ -10,7 +10,10 @@ namespace Warships.Bots;
 
 // What a bot knows about one ship, from the server's state messages.
 public record ShipView(int Id, int Team, double Lon, double Lat, double Heading, bool Aground,
-    double LonPerSecond, double LatPerSecond);
+    double LonPerSecond, double LatPerSecond, int Health = 0, int Port = 0);
+
+// A supply crate floating on the sea.
+public record CrateView(double Lon, double Lat, string Kind);
 
 // One computer captain. It logs in and plays over a WebSocket exactly like a browser:
 // same pages, same cookie, same messages. The server treats it like any other player.
@@ -37,6 +40,9 @@ public class Bot
     private double _nextAbilitySeconds;
     private (double Lon, double Lat, double Seconds)? _lastSeenEnemy;   // radar is limited: remember where
     private readonly int _circleSide = Random.Shared.Next(2) == 0 ? -1 : 1;
+    private int _maxHealth;
+    private List<(double Lon, double Lat)> _ports = [];   // harbor docks, where ships repair
+    private List<CrateView> _crates = [];
 
     private Bot(string username) => Username = username;
 
@@ -118,6 +124,7 @@ public class Bot
     {
         ShipView? me;
         List<ShipView> enemies;
+        List<CrateView> crates;
         lock (_lock)
         {
             if (ShipId is null || Rules is null || !_ships.TryGetValue(ShipId.Value, out me))
@@ -125,6 +132,7 @@ public class Bot
                 return;   // in port, or sunk and watching
             }
             enemies = _ships.Values.Where(ship => ship.Team != me.Team).ToList();
+            crates = _crates;
         }
 
         var now = _clock.Elapsed.TotalSeconds;
@@ -138,15 +146,43 @@ public class Bot
             _lastSeenEnemy = (target.Lon, target.Lat, now);
         }
 
+        // Supplies, when no enemy is close: a damaged bot sails to the nearest harbor or repair
+        // kit, and stops in the harbor until it's mended. Otherwise it goes for a crate it can
+        // use, if one is near.
+        (double Lon, double Lat)? supply = null;
+        var stopToRepair = false;
+        var damaged = me.Health < _maxHealth;
+        if (target is null || distance > range * 1.2)
+        {
+            if (damaged && me.Port != 0)
+            {
+                stopToRepair = true;
+            }
+            else if (damaged && _ports.Count > 0)
+            {
+                supply = _ports.Concat(crates.Where(crate => crate.Kind == "repair").Select(crate => (crate.Lon, crate.Lat)))
+                    .MinBy(spot => DistanceTo(me, spot.Lon, spot.Lat));
+            }
+            else if (crates.Where(crate => damaged || crate.Kind != "repair")
+                         .MinBy(crate => DistanceTo(me, crate.Lon, crate.Lat)) is { } crate
+                     && DistanceTo(me, crate.Lon, crate.Lat) < range * 2)
+            {
+                supply = (crate.Lon, crate.Lat);
+            }
+        }
+
         // Where to go: wander until there's an enemy (heading for the last one seen, for up to
         // half a minute), close in until in range, then circle the target side-on so incoming
         // missiles are more likely to miss.
         double wanted;
-        if (target is null && _lastSeenEnemy is { } last && now - last.Seconds < 30)
+        if (supply is { } spot)
+        {
+            wanted = Bearing(me, spot.Lon, spot.Lat);
+        }
+        else if (target is null && _lastSeenEnemy is { } last && now - last.Seconds < 30)
         {
             wanted = Bearing(me, last.Lon, last.Lat);
-            var gone = new ShipView(0, 0, last.Lon, last.Lat, 0, false, 0, 0);
-            if (Distance(me, gone) < range * 0.3)
+            if (DistanceTo(me, last.Lon, last.Lat) < range * 0.3)
             {
                 _lastSeenEnemy = null;   // nobody here any more
             }
@@ -181,10 +217,11 @@ public class Bot
             _rudder = rudder;
             await SendAsync(new { type = "helm", rudder });
         }
-        if (_throttle != 2)
+        var throttle = stopToRepair ? 0 : 2;
+        if (_throttle != throttle)
         {
-            _throttle = 2;
-            await SendAsync(new { type = "throttle", level = 2 });
+            _throttle = throttle;
+            await SendAsync(new { type = "throttle", level = throttle });
         }
 
         // Abilities: a torpedo where the enemy is heading, a heavy shell at an enemy just out
@@ -285,6 +322,10 @@ public class Bot
                         .FirstOrDefault(c => c?["id"]?.ToString() == _shipClass)?["abilityCooldownMs"]?.GetValue<double>() ?? 20000) / 1000;
                     _nextAbilitySeconds = 0;
                     _lastSeenEnemy = null;
+                    _maxHealth = message["classes"]?.AsArray()
+                        .FirstOrDefault(c => c?["id"]?.ToString() == _shipClass)?["health"]?.GetValue<int>() ?? 1;
+                    _ports = message["ports"]?.AsArray()
+                        .Select(port => (port!["at"]![0]!.GetValue<double>(), port["at"]![1]!.GetValue<double>())).ToList() ?? [];
                     _rudder = 99;
                     _throttle = -1;
                     break;
@@ -295,12 +336,14 @@ public class Bot
                     break;
                 case "state":
                     ReadShips(message["ships"]!.AsArray());
+                    _crates = message["crates"]?.AsArray()
+                        .Select(c => new CrateView(c![1]!.GetValue<double>(), c[2]!.GetValue<double>(), c[3]!.ToString())).ToList() ?? [];
                     break;
             }
         }
     }
 
-    // Ships arrive as [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground].
+    // Ships arrive as [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke, port].
     // Speed is worked out from how far each ship moved since the last message.
     private void ReadShips(JsonArray ships)
     {
@@ -323,7 +366,7 @@ public class Bot
                 latSpeed = 0.7 * before.LatPerSecond + 0.3 * (lat - before.Lat) / seconds;
             }
             _ships[id] = new ShipView(id, s[2]!.GetValue<int>(), lon, lat, s[6]!.GetValue<double>(),
-                s[10]!.GetValue<int>() == 1, lonSpeed, latSpeed);
+                s[10]!.GetValue<int>() == 1, lonSpeed, latSpeed, s[8]!.GetValue<int>(), s.Count > 12 ? s[12]!.GetValue<int>() : 0);
             seen.Add(id);
         }
         foreach (var id in _ships.Keys.Where(id => !seen.Contains(id)).ToList())
@@ -360,10 +403,12 @@ public class Bot
         return (Math.Atan2(east, north) * 180 / Math.PI + 360) % 360;
     }
 
-    private static double Distance(ShipView a, ShipView b)
+    private static double Distance(ShipView a, ShipView b) => DistanceTo(a, b.Lon, b.Lat);
+
+    private static double DistanceTo(ShipView a, double lon, double lat)
     {
-        var east = (b.Lon - a.Lon) * MetersPerDegreeLon((a.Lat + b.Lat) / 2);
-        var north = (b.Lat - a.Lat) * 111_320;
+        var east = (lon - a.Lon) * MetersPerDegreeLon((a.Lat + lat) / 2);
+        var north = (lat - a.Lat) * 111_320;
         return Math.Sqrt(east * east + north * north);
     }
 

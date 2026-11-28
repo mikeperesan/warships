@@ -86,6 +86,20 @@ export const sounds = {
             tone(c, at, out, { type: "sawtooth", from: 165, to: 162, length: 1.1, level: 0.25, filter: 700 });
         });
     },
+    // You picked up a supply crate: two quick rising notes.
+    pickup(volume = 1) {
+        play(volume, (c, at, out) => {
+            tone(c, at, out, { type: "triangle", from: 880, to: 880, length: 0.12, level: 0.35 });
+            tone(c, at + 0.09, out, { type: "triangle", from: 1318.5, to: 1318.5, length: 0.25, level: 0.35 });
+        });
+    },
+    // A hit mended in port: a hammer on steel.
+    repair(volume = 1) {
+        play(volume, (c, at, out) => {
+            burst(c, at, out, { type: "bandpass", from: 3200, to: 2400, length: 0.08, level: 0.6, q: 4 });
+            tone(c, at, out, { type: "triangle", from: 1240, to: 1180, length: 0.35, level: 0.2 });
+        });
+    },
     // Your team rules the sea: four rising notes.
     fanfare(volume = 1) {
         play(volume, (c, at, out) => {

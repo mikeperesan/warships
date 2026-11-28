@@ -53,6 +53,29 @@ public static class Balance
     // can't see it) until this runs out or it fires.
     public static readonly TimeSpan SmokeDuration = TimeSpan.FromSeconds(8);
 
+    // Ports: real harbors from GeoData/ports.geojson. A ship stopped inside a harbor's circle
+    // mends one hit every RepairTime, up to full health. Getting hit starts the clock again.
+    public const double DockRadius = 0.03;
+    public static readonly TimeSpan RepairTime = TimeSpan.FromSeconds(4);
+
+    // Supply crates float at random spots on the water, and the first ship to reach one gets
+    // it: a repair kit (one hit mended; only damaged ships pick these up), ammunition (the
+    // guns reload at once, then twice as fast for a while) or coal (half again as fast for a
+    // while). A sea with ships in it gets a new crate every CrateEvery, up to 2 + one for every
+    // 3 ships (at most MaxCrates). One that nobody takes sinks after CrateLifetime.
+    public static readonly string[] CrateKinds = ["repair", "ammo", "coal"];
+    public const double CratePickup = 0.02;        // how close a ship has to come
+    public const double CrateClearance = 0.08;     // new crates appear at least this far from every ship
+    public static readonly TimeSpan CrateEvery = TimeSpan.FromSeconds(6);
+    public static readonly TimeSpan CrateLifetime = TimeSpan.FromSeconds(120);
+    public const int MaxCrates = 8;
+    public static readonly TimeSpan AmmoDuration = TimeSpan.FromSeconds(20);
+    public static readonly TimeSpan CoalDuration = TimeSpan.FromSeconds(15);
+    public const double CoalSpeed = 1.5;           // times the ship's normal speed
+
+    // Repairs and crate pickups are checked this often (in ticks): 4 times a second.
+    public const int SupplyCheckEvery = 5;
+
     // Messages a browser may send per second before the rest are ignored.
     public const int MaxCommandsPerSecond = 30;
 }

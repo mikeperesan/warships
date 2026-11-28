@@ -157,6 +157,9 @@ app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
         spawnQueries = geo.SpawnQueries.Snapshot(),
         radarChecksEveryTick = geo.RadarChecks.Snapshot(),
         torpedoChecks = geo.TorpedoChecks.Snapshot(),
+        portChecks = geo.PortChecks.Snapshot(),
+        crateChecks = geo.CrateChecks.Snapshot(),
+        crateSpawns = geo.CrateSpawns.Snapshot(),
     },
 }));
 

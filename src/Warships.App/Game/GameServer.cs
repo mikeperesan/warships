@@ -32,6 +32,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
     private int _nextTeamId = 1;
     private int _nextMissileId = 1;
     private int _nextTorpedoId = 1;
+    private int _nextCrateId = 1;
+    private long _tickNumber;
 
     // Radar: the enemy ships each team can see this tick (team id -> ship ids).
     private Dictionary<int, HashSet<int>> _visible = [];
@@ -75,6 +77,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         foreach (var sea in await geo.LoadSeasAsync())
         {
             _seas[sea.Id] = sea;
+        }
+        foreach (var port in await geo.LoadPortsAsync())
+        {
+            _seas.GetValueOrDefault(port.SeaId)?.Ports.Add(port);
         }
     }
 
@@ -216,7 +222,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         }
 
         LaunchReadyTeams(now);
-        await MoveShipsAsync(seconds);
+        UpdateCrates(now);
+        await MoveShipsAsync(seconds, now);
 
         // PostGIS gets every ship's position on every tick, so the splash queries below
         // see exactly where ships are right now.
@@ -237,6 +244,13 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         // With every position saved: who can see whom (limited radar only), and which torpedoes hit.
         await UpdateRadarAsync(_limitedRadar && allShips.Count > 0);
         await CheckTorpedoesAsync(now);
+
+        // Supplies, 4 times a second: who is in a harbor, and who reached a crate.
+        if (++_tickNumber % Balance.SupplyCheckEvery == 0)
+        {
+            await CheckPortsAsync(now);
+            await CheckCratesAsync(now);
+        }
 
         foreach (var sea in _seas.Values)
         {
@@ -276,7 +290,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
     // Objective 4: every moving ship's next position is checked against the real
     // coastline (and the sea's edge) with one PostGIS query per tick.
-    private async Task MoveShipsAsync(double seconds)
+    private async Task MoveShipsAsync(double seconds, TimeSpan now)
     {
         var moves = new List<(Ship Ship, GeoPoint Next)>();
         var torpedoMoves = new List<(Sea Sea, Torpedo Torpedo, GeoPoint Next, double Meters)>();
@@ -295,7 +309,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 ship.Turn(seconds);
                 if (ship.Throttle > 0)
                 {
-                    moves.Add((ship, ship.NextPosition(sea.FullSpeedMetersPerSecond, seconds)));
+                    moves.Add((ship, ship.NextPosition(sea.FullSpeedMetersPerSecond, seconds, now)));
                 }
                 else
                 {
@@ -628,7 +642,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
         var missile = new Missile(_nextMissileId++, player, ship.Position, target, now + Balance.MissileFlight, heavyShell);
         sea.Missiles.Add(missile);
-        ship.ReadyToFireAt = now + Balance.Reload;
+        var reload = ship.ReloadTime(now);   // halved by ammunition from a crate
+        ship.ReadyToFireAt = now + reload;
         ship.ProtectedUntil = now;   // firing ends spawn protection: no attacking from safety
         ship.SmokeUntil = now;       // and gives a smoke screen away
         if (heavyShell)
@@ -636,7 +651,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             ship.AbilityReadyAt = now + ship.Class.AbilityCooldown;
         }
         player.ShotsFired++;
-        sea.NewShots.Add(new Shot(missile.Id, ship, ship.Position, target, heavyShell));
+        sea.NewShots.Add(new Shot(missile.Id, ship, ship.Position, target, heavyShell, reload));
     }
 
     // Each ship's ability (the E key). Destroyer: a torpedo toward `toward`. Patrol boat: a
@@ -726,6 +741,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             }
             sea.Torpedoes.Remove(torpedo);
             target.Health -= Balance.TorpedoDamage;
+            target.NextRepairAt = null;   // getting hit starts the repair clock again
             torpedo.Owner.Hits++;
             sea.Splashes.Add(new { missile = -torpedo.Id, at = Point(torpedo.Position), hits = new[] { target.Id }, torpedo = true });
             if (target.Health <= 0)
@@ -733,6 +749,149 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 SinkShip(sea, target, torpedo.Owner, now);
             }
         }
+    }
+
+    // Supply crates: ones nobody took sink, and a sea with ships in it gets a new one every
+    // few seconds. PostGIS picks the spot, off the game loop.
+    private void UpdateCrates(TimeSpan now)
+    {
+        foreach (var sea in _seas.Values)
+        {
+            sea.Crates.RemoveAll(crate => crate.SinksAt <= now);
+            var wanted = Math.Min(Balance.MaxCrates, 2 + sea.Ships.Count / 3);
+            if (sea.Ships.Count == 0 || sea.CrateComing || now < sea.NextCrateAt || sea.Crates.Count >= wanted)
+            {
+                continue;
+            }
+            sea.CrateComing = true;
+            sea.NextCrateAt = now + Balance.CrateEvery;
+            RunInBackground(async () =>
+            {
+                GeoPoint? spot = null;
+                try
+                {
+                    spot = await geo.CrateSpotAsync(sea.Id, sea.SizeMeters * Balance.CrateClearance);
+                }
+                finally
+                {
+                    _inbox.Enqueue(() =>
+                    {
+                        sea.CrateComing = false;
+                        if (spot is { } at && sea.Ships.Count > 0)
+                        {
+                            // The kind the sea has fewest of (ties at random), so there's always a mix.
+                            var kind = Balance.CrateKinds.OrderBy(k => sea.Crates.Count(crate => crate.Kind == k))
+                                .ThenBy(_ => Random.Shared.Next()).First();
+                            sea.Crates.Add(new Crate(_nextCrateId++, kind, at, GameClock.Now + Balance.CrateLifetime));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    // Repairs: one PostGIS query finds which ships are inside a harbor's circle. A damaged
+    // ship stopped there mends one hit every RepairTime.
+    private async Task CheckPortsAsync(TimeSpan now)
+    {
+        var ships = _seas.Values.SelectMany(sea => sea.Ships.Values).ToList();
+        if (ships.Count == 0)
+        {
+            return;
+        }
+        Dictionary<int, int> inPort;
+        try
+        {
+            inPort = await geo.ShipsInPortAsync();
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Port check failed");
+            return;
+        }
+
+        foreach (var ship in ships)
+        {
+            ship.InPort = inPort.TryGetValue(ship.Id, out var portId) ? ship.Sea.Ports.Find(port => port.Id == portId) : null;
+            var repairing = ship.InPort is not null && ship.Throttle == 0 && ship.Health < ship.Class.Health;
+            if (!repairing)
+            {
+                ship.NextRepairAt = null;
+            }
+            else if (ship.NextRepairAt is null)
+            {
+                ship.NextRepairAt = now + Balance.RepairTime;
+            }
+            else if (now >= ship.NextRepairAt)
+            {
+                Mend(ship);
+                ship.NextRepairAt = ship.Health < ship.Class.Health ? now + Balance.RepairTime : null;
+            }
+        }
+    }
+
+    // Supply crates: one PostGIS query finds the ships within reach of each crate. The
+    // nearest one that can use it gets it (repair kits only go to damaged ships).
+    private async Task CheckCratesAsync(TimeSpan now)
+    {
+        var floating = _seas.Values.Where(sea => sea.Ships.Count > 0)
+            .SelectMany(sea => sea.Crates.Select(crate => (Sea: sea, Crate: crate))).ToList();
+        if (floating.Count == 0)
+        {
+            return;
+        }
+        List<(int CrateId, int ShipId)> reached;
+        try
+        {
+            reached = await geo.CratesReachedAsync(floating.Select(f => (f.Crate.Id, f.Sea.Id, f.Crate.Position, f.Sea.CratePickupMeters)).ToList());
+        }
+        catch (Exception e)
+        {
+            logger.LogError(e, "Crate check failed");
+            return;
+        }
+
+        foreach (var (sea, crate) in floating)
+        {
+            var ship = reached.Where(hit => hit.CrateId == crate.Id)
+                .Select(hit => sea.Ships.GetValueOrDefault(hit.ShipId))
+                .FirstOrDefault(ship => ship is not null && (crate.Kind != "repair" || ship.Health < ship.Class.Health));
+            if (ship is null)
+            {
+                continue;
+            }
+            sea.Crates.Remove(crate);
+            switch (crate.Kind)
+            {
+                case "repair":
+                    Mend(ship);
+                    break;
+                case "ammo":
+                    ship.ReadyToFireAt = now;   // reloaded at once
+                    ship.AmmoUntil = now + Balance.AmmoDuration;
+                    break;
+                case "coal":
+                    ship.CoalUntil = now + Balance.CoalDuration;
+                    break;
+            }
+            ship.Captain.CratesTaken++;
+            sea.Pickups.Add(new
+            {
+                crate = crate.Id,
+                kind = crate.Kind,
+                ship = ship.Id,
+                captain = ship.Captain.UserId,
+                captainName = ship.Captain.Username,
+                team = ship.Team.Id,
+                at = Point(crate.Position),
+            });
+        }
+    }
+
+    private static void Mend(Ship ship)
+    {
+        ship.Health = Math.Min(ship.Class.Health, ship.Health + 1);
+        ship.Captain.HitsRepaired++;
     }
 
     private async Task LandMissileAsync(Sea sea, Missile missile, TimeSpan now)
@@ -765,6 +924,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
             hits.Add(ship.Id);
             ship.Health -= missile.Heavy ? Balance.HeavyShellDamage : 1;
+            ship.NextRepairAt = null;   // getting hit starts the repair clock again
             missile.Owner.Hits++;
             if (ship.Health <= 0)
             {
@@ -877,7 +1037,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
     // One message per sea per tick, serialized once and sent to everyone at sea there.
     // Ships are compact arrays:
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke, port]
+    // (port: the id of the harbor the ship is in, 0 at sea)
     // Radar is limited, so each team gets its own message: its own ships, plus the enemy
     // ships its radar sees this tick. Enemies out of sight are never sent, so they can't be
     // found in the browser either. Big screens see everything.
@@ -901,6 +1062,11 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             {
                 t.Id, Math.Round(t.Position.Lon, 5), Math.Round(t.Position.Lat, 5), Math.Round(t.Heading, 1), t.Owner.Team.Id,
             }).ToArray(),
+            // Supply crates are there for anyone to grab. [id, lon, lat, kind]
+            ["crates"] = sea.Crates.Select(c => new object[]
+            {
+                c.Id, Math.Round(c.Position.Lon, 5), Math.Round(c.Position.Lat, 5), c.Kind,
+            }).ToArray(),
         };
         if (sea.RosterChanged)
         {
@@ -921,6 +1087,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         if (sea.Victories.Count > 0)
         {
             shared["victory"] = sea.Victories[^1];
+        }
+        if (sea.Pickups.Count > 0)
+        {
+            shared["pickups"] = sea.Pickups.ToArray();
         }
 
         // One message per team (team id 0: the big screens' view of everything).
@@ -974,6 +1144,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 ship.ProtectedUntil > now ? 1 : 0,
                 ship.Aground ? 1 : 0,
                 ship.SmokeUntil > now ? 1 : 0,
+                ship.InPort?.Id ?? 0,
             }).ToArray(),
         };
         if (sea.NewShots.Count > 0)
@@ -990,17 +1161,25 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 to = Point(shot.To),
                 heavy = shot.Heavy,
                 flightMs = Balance.MissileFlight.TotalMilliseconds,
-                reloadMs = Balance.Reload.TotalMilliseconds,
+                reloadMs = shot.Reload.TotalMilliseconds,
             }).ToArray();
         }
         if (teamId != 0)
         {
+            var ours = sea.Ships.Values.Where(ship => ship.Team.Id == teamId).ToList();
             // When each of this team's ships can use its ability again, in milliseconds from now.
-            message["abilities"] = sea.Ships.Values.Where(ship => ship.Team.Id == teamId)
-                .ToDictionary(ship => ship.Id.ToString(), ship => Math.Max(0, Math.Round((ship.AbilityReadyAt - now).TotalMilliseconds)));
+            message["abilities"] = ours.ToDictionary(ship => ship.Id.ToString(), ship => MsLeft(ship.AbilityReadyAt - now));
+            // Ships repairing in port: when the next hit is mended.
+            message["repairs"] = ours.Where(ship => ship.NextRepairAt is not null)
+                .ToDictionary(ship => ship.Id.ToString(), ship => MsLeft(ship.NextRepairAt!.Value - now));
+            // Crate boosts still running: [ammunition, coal], milliseconds left.
+            message["boosts"] = ours.Where(ship => ship.AmmoUntil > now || ship.CoalUntil > now)
+                .ToDictionary(ship => ship.Id.ToString(), ship => new[] { MsLeft(ship.AmmoUntil - now), MsLeft(ship.CoalUntil - now) });
         }
         return Json(message);
     }
+
+    private static double MsLeft(TimeSpan left) => Math.Max(0, Math.Round(left.TotalMilliseconds));
 
     private static void ClearEvents(Sea sea)
     {
@@ -1008,6 +1187,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         sea.Splashes.Clear();
         sea.Sinkings.Clear();
         sea.Victories.Clear();
+        sea.Pickups.Clear();
         sea.Departures.Clear();
     }
 
@@ -1041,8 +1221,15 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         {
             type = "spectating",
             sea = new { id = sea.Id, name = sea.Name },
-            rules = new { splashRadiusMeters = sea.SplashRadiusMeters, gunRangeMeters = sea.GunRangeMeters },
+            rules = new
+            {
+                splashRadiusMeters = sea.SplashRadiusMeters,
+                gunRangeMeters = sea.GunRangeMeters,
+                dockRadiusMeters = sea.DockRadiusMeters,
+                cratePickupMeters = sea.CratePickupMeters,
+            },
             classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health }),
+            ports = PortsMessage(sea),
             teams = teams.ToDictionary(team => team.Id.ToString(), team => new { name = team.Name, color = team.Color }),
             players = teams.SelectMany(team => team.Crew.Values)
                 .ToDictionary(player => player.UserId.ToString(), player => player.Username),
@@ -1152,7 +1339,14 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 torpedoHitMeters = sea.SplashRadiusMeters * Balance.TorpedoHitRadius,
                 smokeMs = Balance.SmokeDuration.TotalMilliseconds,
                 limitedRadar = _limitedRadar,
+                dockRadiusMeters = sea.DockRadiusMeters,
+                repairMs = Balance.RepairTime.TotalMilliseconds,
+                cratePickupMeters = sea.CratePickupMeters,
+                ammoMs = Balance.AmmoDuration.TotalMilliseconds,
+                coalMs = Balance.CoalDuration.TotalMilliseconds,
+                coalSpeed = Balance.CoalSpeed,
             },
+            ports = PortsMessage(sea),
             classes = Balance.Classes.Select(c => new
             {
                 id = c.Id,
@@ -1166,6 +1360,10 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             }),
         });
     }
+
+    // The sea's harbors: where to repair (at) and where the real port is (town).
+    private static object[] PortsMessage(Sea sea) =>
+        sea.Ports.Select(port => (object)new { id = port.Id, name = port.Name, at = Point(port.Dock), town = Point(port.Town) }).ToArray();
 
     private static byte[] GameOverMessage(Player player, TimeSpan now, bool teamSunk)
     {
@@ -1186,6 +1384,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 teamShipsSunk = team.Crew.Values.Sum(p => p.ShipsSunk),
                 teamSecondsAtSea = (int)(now - (team.LaunchedAt ?? now)).TotalSeconds,
                 seasRuled = player.Victories,
+                cratesTaken = player.CratesTaken,
+                hitsRepaired = player.HitsRepaired,
             },
         });
     }

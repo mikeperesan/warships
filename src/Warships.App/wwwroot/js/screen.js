@@ -1,8 +1,9 @@
-import { Projection, forEachPolygon, lerpHeading, teamColor } from "./geo.js";
+import { Projection, forEachPolygon, lerpHeading, teamColor, drawAnchor, drawCrate, CRATES, PORT_COLOR } from "./geo.js";
 import { watchStats, withMs } from "./live-stats.js";
 
-// The big screen for a projector: one whole sea with every ship, missile and splash,
-// a QR code to join, the teams and best captains, and the live PostGIS timings.
+// The big screen for a projector: one whole sea with every ship, missile and splash, its
+// harbors and supply crates, a QR code to join, the teams and best captains, and the live
+// PostGIS timings.
 // It watches through the game's own WebSocket with the "spectate" command, so it needs
 // a logged-in account (one only for the screen: one game per account).
 
@@ -100,8 +101,12 @@ async function showSea(message) {
     const current = {
         sea: message.sea,
         splashKm: message.rules.splashRadiusMeters / 1000,
+        dockKm: message.rules.dockRadiusMeters / 1000,
+        ports: message.ports,   // [{ id, name, at: [lon, lat], town: [lon, lat] }]
+        crates: [],
         teams: message.teams,
         players: message.players,
+        classes: message.classes,
         ships: new Map(),
         missiles: [],
         splashes: [],
@@ -139,10 +144,10 @@ function applyState(message) {
         view.teams = message.teams;
     }
 
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke, port]
     // The big screen sees every ship, including ones hidden from enemy radar.
     const present = new Set();
-    for (const [id, captain, team, classIndex, lon, lat, heading, , health, protectedFlag, , smoke] of message.ships) {
+    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, , smoke, port] of message.ships) {
         present.add(id);
         const previous = view.ships.get(id);
         const from = previous ? interpolate(previous, now) : { lon, lat, heading };
@@ -150,6 +155,8 @@ function applyState(message) {
             captain, team, classIndex, lon, lat, heading, health,
             protected: protectedFlag === 1,
             smoke: smoke === 1,
+            // Stopped in a harbor with damage to mend.
+            repairing: port > 0 && throttle === 0 && health < (view.classes?.[classIndex]?.health ?? 0),
             fromLon: from.lon, fromLat: from.lat, fromHeading: from.heading,
             updatedAt: now,
         });
@@ -160,8 +167,12 @@ function applyState(message) {
         }
     }
 
-    // Torpedoes: [id, lon, lat, heading, team].
+    // Torpedoes: [id, lon, lat, heading, team]. Crates: [id, lon, lat, kind].
     view.torpedoes = message.torpedoes ?? [];
+    view.crates = message.crates ?? [];
+    for (const pickup of message.pickups ?? []) {
+        addPickupFeed(pickup);
+    }
 
     for (const shot of message.shots ?? []) {
         view.missiles.push({ id: shot.id, team: shot.team, from: shot.from, to: shot.to, firedAt: now, landsAt: now + shot.flightMs });
@@ -240,6 +251,41 @@ function draw() {
     const now = performance.now();
     const splashPx = Math.max(4, view.splashKm * scale);
 
+    // Harbors: a dotted line from the real port to its dock, the circle to stop in for
+    // repairs, an anchor and the name.
+    c.font = "600 12px system-ui, sans-serif";
+    c.textAlign = "center";
+    for (const port of view.ports ?? []) {
+        const dock = toScreen(...port.at);
+        const town = toScreen(...port.town);
+        c.strokeStyle = "rgba(127, 216, 255, 0.5)";
+        c.lineWidth = 1;
+        c.setLineDash([2, 4]);
+        c.beginPath();
+        c.moveTo(town.x, town.y);
+        c.lineTo(dock.x, dock.y);
+        c.stroke();
+        c.beginPath();
+        c.arc(dock.x, dock.y, Math.max(8, view.dockKm * scale), 0, 2 * Math.PI);
+        c.stroke();
+        c.setLineDash([]);
+        c.fillStyle = PORT_COLOR;
+        c.fillRect(town.x - 2, town.y - 2, 4, 4);
+        c.strokeStyle = PORT_COLOR;
+        c.lineWidth = 1.6;
+        drawAnchor(c, dock.x, dock.y, 14);
+        c.shadowColor = "#000";
+        c.shadowBlur = 4;
+        c.fillText(port.name, dock.x, dock.y + 20);
+        c.shadowBlur = 0;
+    }
+
+    // Supply crates, gently pulsing.
+    for (const [id, lon, lat, kind] of view.crates) {
+        const p = toScreen(lon, lat);
+        drawCrate(c, p.x, p.y, 6 + Math.sin(now / 300 + id), kind);
+    }
+
     // Missiles in the air: a line from the ship, and the red circle where they'll land.
     for (const missile of view.missiles) {
         const from = toScreen(...missile.from);
@@ -296,6 +342,10 @@ function draw() {
         const color = teamColor(view.teams[ship.team]?.color ?? 0);
         if (ship.protected) {
             ring(c, p, size + 6, "rgba(127, 243, 255, 0.6)", 1.5);
+        }
+        if (ship.repairing) {
+            // A ring in the harbor color that pulses while the hull is mended.
+            ring(c, p, size + 5 + 3 * Math.sin(now / 200), PORT_COLOR, 2);
         }
         if (ship.smoke) {
             // A smoke screen: hidden from enemy radar, but the room can see it.
@@ -375,6 +425,19 @@ function addFeed(sinking) {
     }
 }
 
+// "Name picked up a repair kit", with the crate's color as the dot.
+function addPickupFeed(pickup) {
+    const crate = CRATES[pickup.kind];
+    const line = element("li", "");
+    const dot = element("span", "", "dot");
+    dot.style.background = crate?.color ?? "#ffffff";
+    line.append(labelled(pickup.captainName, view.teams[pickup.team]?.color), " picked up ", dot, ` ${crate?.name.toLowerCase() ?? "a crate"}`);
+    ui.feed.prepend(line);
+    while (ui.feed.children.length > 6) {
+        ui.feed.lastElementChild.remove();
+    }
+}
+
 // A name with a dot in its team's color. The name itself stays in the text color, so
 // it's readable whatever the team's color.
 function labelled(text, color) {
@@ -437,7 +500,10 @@ function showStats(stats) {
         ["Game tick", withMs(stats.queries.tick.averageMs), "of a 50 ms budget"],
         ["Water check", withMs(stats.queries.water.averageMs), "every ship, every tick"],
         ["Position writes", withMs(stats.queries.positions.averageMs), "every ship, every tick"],
-        ["Radar check", withMs(stats.queries.radar.averageMs), "who sees whom, every tick"],
+        // Radar only runs with LIMITED_RADAR on.
+        ...(stats.queries.radar.count ? [["Radar check", withMs(stats.queries.radar.averageMs), "who sees whom, every tick"]] : []),
+        ["Harbor check", withMs(stats.queries.port.averageMs), "who is in port, 4× a second"],
+        ["Crate check", stats.queries.crate.count ? withMs(stats.queries.crate.averageMs) : "–", "who reached a crate"],
         ["Splash query", stats.queries.splash.count ? withMs(stats.queries.splash.sinceStartMs) : "–", "average per missile"],
         ["Spawn query", stats.queries.spawn.count ? withMs(stats.queries.spawn.sinceStartMs) : "–", "average per team"],
     ];

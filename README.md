@@ -24,7 +24,7 @@ To play without other people, start the app with the optional practice bots:
 docker compose --profile bots up --build
 ```
 
-- **Enemies:** two all-bot teams sail the North Sea. They hunt the nearest enemy, circle to dodge, and aim ahead of moving ships, with some deliberate inaccuracy. When a bot team sinks, it forms again.
+- **Enemies:** two all-bot teams sail the North Sea. They hunt the nearest enemy, circle to dodge, and aim ahead of moving ships, with some deliberate inaccuracy. With no enemy close, a damaged bot heads for a harbor or a repair kit, and bots grab crates nearby. When a bot team sinks, it forms again.
 - **Teammates:** pick the North Sea and start or join a team. Two bots take the empty ships, so you set sail right away.
 - **Settings:** choose the sea and the number of enemy teams with `BOT_SEA` (`med`, `caribbean`, `north` or `scs`) and `BOT_TEAMS`, for example `BOT_SEA=med BOT_TEAMS=3 docker compose --profile bots up --build`.
 - **Accounts:** bots register like players, with fresh accounts each run, named like `nelson_bot417`.
@@ -45,12 +45,12 @@ Plain `docker compose up` doesn't start the bots.
 | `src/Warships.App/` | The app (ASP.NET Core) |
 | `src/Warships.App/Game/` | The game server: seas, teams, ships, missiles, and the 20-per-second game loop. Tuning is in `Balance.cs` |
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
-| `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
+| `src/Warships.App/GeoData/` | Map data (seas, coastlines and harbors), loaded into PostGIS on startup |
 | `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js`, `chat.js`, `leaderboard.js`, `audio.js` (sound effects), `profile.js` and `ranks.js` (profile pages) |
 | `src/Warships.App/wwwroot/screen.html`, `stats.html` | The big screen for a projector and the live stats page (`js/screen.js`, `js/stats.js`, `js/live-stats.js`) |
 | `src/Warships.App/wwwroot/data/world-land.json` | World coastlines for the globe ([Natural Earth](https://www.naturalearthdata.com/) 1:110m land, public domain) |
 | `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
-| `tools/geodata/prepare.sql` | How the map data was made from Natural Earth |
+| `tools/geodata/prepare.sql`, `ports.sql` | How the map data and the harbors were made from Natural Earth |
 | `tools/bots/` | Optional practice bots that play over the same WebSocket as a browser |
 
 ## How to play (Objective 3)
@@ -72,7 +72,7 @@ Plain `docker compose up` doesn't start the bots.
    - **Fire:** let go.
    - **Landing:** missiles take 1.5 seconds to land, and every ship within the red circle where one lands takes a hit. Everyone sees that circle, so keep moving, and aim ahead of moving ships.
    - Each ship reloads for 4 seconds. Teammates can't hurt each other.
-6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land. A yellow line shows where your guns point. Change its range with − and +, up to the whole sea.
+6. **Radar:** it shows every ship in the sea, your team in green and other teams in their colors, plus missiles and where they'll land, harbors (anchors) and supply crates (diamonds). A yellow line shows where your guns point. Change its range with − and +, up to the whole sea.
 7. **After sinking:** if your ship sinks, the camera follows a teammate's ship until your whole team is sunk. Then you see your results and go back to port.
 8. **Ruling the sea:** when the last rival team in your sea goes down, every captain there (and the big screen) sees "*Your team* rules the *sea*!", and it counts on your profile. The battle goes on for whoever sails in next.
 9. **Sound:** firing, splashes, hits, sinkings and a horn when you set sail, quieter the farther away they are. They're made in the browser with the Web Audio API, so there are no sound files. Turn sound off with the **Sound** button or M.
@@ -80,6 +80,13 @@ Plain `docker compose up` doesn't start the bots.
     - **Battleship, heavy shell (20 s):** arm it, and your next shot flies up to 1.6 times as far, splashes 1.4 times as wide and does 2 damage.
     - **Destroyer, torpedo (15 s):** runs straight the way your guns point, at 3 times a destroyer's top speed, and hits the first enemy in its path for 2 damage. Land stops it.
     - **Patrol boat, smoke screen (25 s):** for 8 seconds shells and torpedoes can't hit you. Firing ends it early.
+11. **Harbors:** each sea has 8 real ports, like Bergen, Dover, Barcelona and Singapore. Each shows as an anchor on the radar and a lighthouse in 3D. Stop inside a harbor's circle and your ship mends one hit every 4 seconds, up to full health. Getting hit starts the clock again, and a stopped ship is an easy target. Many real ports are up a river or at the end of a fjord, too narrow for the game's ships, so each harbor's dock is on open water near the town. The big screen draws a dotted line from each dock to its real port.
+12. **Supply crates:** crates float at random spots, and the first ship to sail over one gets it:
+    - **Repair kit** (green): one hit mended. Only damaged ships pick these up.
+    - **Ammunition** (yellow): your guns reload at once, then twice as fast for 20 seconds.
+    - **Coal** (orange): half again as fast for 15 seconds.
+
+    A sea with ships in it gets a new crate every 6 seconds, up to 2 plus one for every 3 ships, always a mix of kinds. A crate nobody takes sinks after 2 minutes. Everyone sees who took one, and your results count the crates you took and the hits you repaired.
 
 How it works:
 
@@ -113,7 +120,7 @@ It's off by default, because the project requires that everyone in the shared sp
 
 ## Big screen and live stats
 
-- **Big screen** (`/screen.html`, for a projector): the whole sea, live, with every ship, missile, splash and sinking, the teams at sea and the best captains, a QR code with the site's address to scan and join, and the PostGIS timings along the bottom. It shows the event sea (or else the busiest sea), with buttons for the others.
+- **Big screen** (`/screen.html`, for a projector): the whole sea, live, with every ship, missile, splash and sinking, the harbors and supply crates (and who picked them up), the teams at sea and the best captains, a QR code with the site's address to scan and join, and the PostGIS timings along the bottom. It shows the event sea (or else the busiest sea), with buttons for the others.
   - Log in on the projector's computer with an account just for the screen. Each account plays one game at a time, so playing on that account somewhere else stops the screen.
   - It watches through the game's WebSocket with a `spectate` command. A screen has no ship, so it can't steer or fire, and it isn't in any chat room.
   - The QR code comes from `/api/join-qr.svg`, which the app makes with [QRCoder](https://github.com/codebude/QRCoder) (MIT license).
@@ -178,6 +185,8 @@ What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 - **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those. The app's database connections turn off Postgres's JIT compiler (`Options=-c jit=off` in `compose.yml`): it judged this query expensive and spent about 200 ms compiling it to machine code on every launch, far longer than the query itself takes to run.
 - **Radar** (every tick, with limited radar on). One query on `ship_positions` finds, for every team, the enemy ships within the radar range of any of its ships: a self-join with `ST_DWithin` on `geography`, so ranges are real meters on the curved Earth. The GiST index on `pos` turns each ship's "who is near me?" into an index lookup. Each team's state message then holds only what it can see.
 - **Torpedoes** (every tick while one is running). Torpedoes go into the same per-tick water check as ships (so land stops them), and one more query finds the enemy ships within hit range of each torpedo (`ST_DWithin` on `geography`, nearest first with `ST_Distance`).
+- **Real harbors.** `GeoData/ports.geojson` holds 8 real ports for each sea from Natural Earth's ports. `tools/geodata/ports.sql` picked them with PostGIS too. It keeps ports within 25 km of a sea's water (`ST_DWithin` on `geography`) and finds each one's dock on open water: it shrinks the water away from every coast with a negative `ST_Buffer` in meters, then takes the `ST_ClosestPoint` to the town. It then spreads the picks around the coast. In the game, one query 4 times a second joins `ship_positions` with the `ports` table to find every ship inside a harbor's circle (`ST_DWithin` on `geography`, with a GiST index on the docks). Ships stopped there repair.
+- **Supply crates.** A new crate's spot comes from `ST_GeneratePoints` on the sea's water, skipping spots within 8% of the sea's size of any ship. That query runs off the game loop. Who reached a crate is one query for every crate in every sea, 4 times a second: `ST_DWithin` against `ship_positions`, nearest ship first.
 - **Fair rules on any sea.** Each sea's size (the square root of `ST_Area` of its water, in square meters) scales ship speed, gun range and splash radius.
 
 **Evidence:** `/api/stats` reports live timings for each kind of query, and `/stats.html` shows them as they change. We load-tested the deployed server (a DigitalOcean droplet with 2 GB of RAM) with practice bots fighting in the Mediterranean, adding captains in steps:

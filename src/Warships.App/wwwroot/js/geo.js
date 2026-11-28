@@ -1,4 +1,4 @@
-// Map math shared by the 3D view and the radar.
+// Map math and map symbols shared by the 3D view, the radar and the big screen.
 
 const KM_PER_DEGREE = 111.32;
 
@@ -70,4 +70,45 @@ const TEAM_COLORS = ["#ff5a4e", "#ffb238", "#c86bfa", "#ff7eb6", "#5b8def", "#f2
 
 export function teamColor(colorIndex) {
     return TEAM_COLORS[colorIndex % TEAM_COLORS.length];
+}
+
+// Supply crates: what each kind is called, what it does, and its color on the radar, in 3D
+// and on the big screen. The server decides the rules (Balance.cs).
+export const CRATES = {
+    repair: { name: "Repair kit", does: "one hit mended", color: "#6be585" },
+    ammo: { name: "Ammunition", does: "guns reload twice as fast", color: "#ffd166" },
+    coal: { name: "Coal", does: "half again as fast", color: "#ff8c5a" },
+};
+
+// Harbors, where stopped ships repair.
+export const PORT_COLOR = "#7fd8ff";
+
+// A small anchor at (x, y) on a 2D canvas, `size` pixels tall, in the current stroke style.
+export function drawAnchor(c, x, y, size) {
+    const s = size / 2;
+    c.beginPath();
+    c.arc(x, y - s * 0.75, s * 0.22, 0, 2 * Math.PI);   // the ring at the top
+    c.moveTo(x, y - s * 0.53);
+    c.lineTo(x, y + s * 0.85);                          // the shank
+    c.moveTo(x - s * 0.4, y - s * 0.25);
+    c.lineTo(x + s * 0.4, y - s * 0.25);                // the stock
+    c.moveTo(x - s * 0.8, y + s * 0.2);
+    c.quadraticCurveTo(x - s * 0.65, y + s * 0.9, x, y + s * 0.85);
+    c.quadraticCurveTo(x + s * 0.65, y + s * 0.9, x + s * 0.8, y + s * 0.2);   // the arms
+    c.stroke();
+}
+
+// A supply crate on a 2D canvas: a diamond in the crate's color.
+export function drawCrate(c, x, y, size, kind) {
+    c.beginPath();
+    c.moveTo(x, y - size);
+    c.lineTo(x + size, y);
+    c.lineTo(x, y + size);
+    c.lineTo(x - size, y);
+    c.closePath();
+    c.fillStyle = CRATES[kind]?.color ?? "#ffffff";
+    c.fill();
+    c.lineWidth = 1.5;
+    c.strokeStyle = "#06141f";
+    c.stroke();
 }

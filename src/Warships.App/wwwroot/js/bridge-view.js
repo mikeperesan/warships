@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { forEachPolygon } from "./geo.js";
+import { forEachPolygon, CRATES, PORT_COLOR } from "./geo.js";
 import { COLORS, SUN_DIRECTION, makeSky, makeWater, updateWater } from "./ocean.js";
 import { buildShip } from "./ship-model.js";
 import { SmokePlume, Wake, bowWave, glowSprite, smokeSprite } from "./effects.js";
@@ -13,13 +13,15 @@ const CLASS_SCALE = [1.3, 1.0, 0.7];         // battleship, destroyer, patrol bo
 const CLASS_SPEED = [0.7, 1.0, 1.4];
 
 export class BridgeView {
-    constructor(canvas, map, projection, rules) {
+    // ports: the sea's harbors, in km ({ name, x, y }).
+    constructor(canvas, map, projection, rules, ports = []) {
         this.canvas = canvas;
         this.projection = projection;
         const seaKm = rules.seaSizeMeters / 1000;
         const rangeKm = rules.gunRangeMeters / 1000;
         this.shipLength = seaKm * 0.004;
         this.splashKm = rules.splashRadiusMeters / 1000;
+        this.crateKm = (rules.cratePickupMeters ?? 0) / 1000;
         this.heavyScale = (rules.heavyShellSplashMeters ?? rules.splashRadiusMeters) / rules.splashRadiusMeters;
 
         this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true });
@@ -49,11 +51,15 @@ export class BridgeView {
         // Low hills: tall enough to show on the horizon, low enough not to hide ships.
         this.addLand(map.land, seaKm * 0.0005);
         this.addSeaEdge(map.water);
+        this.ports = ports.map(port => this.addPort(port, (rules.dockRadiusMeters ?? 0) / 1000));
+        // Harbor names only show nearby: farther out the haze would turn them into pale boxes.
+        this.portLabelKm = rangeKm * 1.5;
 
         this.ships = new Map();      // ship id -> everything drawn for that ship
         this.missiles = new Map();   // missile id -> { head, trail, target }
         this.splashes = new Map();   // splash key -> { column, ring, fireball, smoke }
         this.torpedoes = new Map();  // torpedo id -> { head, wake }
+        this.crates = new Map();     // crate id -> { group, box, glow }
 
         // While fire is held: a circle where the missile will land, and a beam above it,
         // since a circle lying flat on the water is hard to see far away.
@@ -100,6 +106,35 @@ export class BridgeView {
         });
     }
 
+    // A harbor: a lighthouse with a blinking lamp, the circle to stop in for repairs, and
+    // its name. Returns the parts render() changes: the lamp blinks, the name hides far away.
+    addPort(port, dockKm) {
+        const height = this.shipLength * 1.8;
+        const radius = this.shipLength * 0.12;
+        const group = new THREE.Group();
+        const tower = new THREE.Mesh(
+            new THREE.CylinderGeometry(radius * 0.7, radius, height, 12),
+            new THREE.MeshStandardMaterial({ color: "#f2f2ee", roughness: 0.6 }));
+        tower.position.y = height / 2;
+        const band = new THREE.Mesh(
+            new THREE.CylinderGeometry(radius * 0.86, radius * 0.92, height * 0.18, 12),
+            new THREE.MeshStandardMaterial({ color: "#c8352b", roughness: 0.6 }));
+        band.position.y = height * 0.45;
+        const lamp = glowSprite("#fff3b0", this.shipLength * 0.9);
+        lamp.position.y = height * 1.02;
+        const label = makeLabel(`⚓ ${port.name}`, PORT_COLOR);
+        label.position.y = height * 1.25;
+        group.add(tower, band, lamp, label);
+        if (dockKm > 0) {
+            const ring = flatRing(dockKm, PORT_COLOR, 0.35);
+            ring.position.y = 0.04;
+            group.add(ring);
+        }
+        group.position.set(port.x, 0, -port.y);
+        this.scene.add(group);
+        return { lamp, label, x: port.x, z: -port.y };
+    }
+
     ringToVectors(ring) {
         const points = ring.map(([lon, lat]) => {
             const p = this.projection.toKm(lon, lat);
@@ -131,7 +166,13 @@ export class BridgeView {
         this.updateMissiles(scene.missiles);
         this.updateSplashes(scene.splashes, scene.now);
         this.updateTorpedoes(scene.torpedoes ?? [], scene.now);
+        this.updateCrates(scene.crates ?? [], scene.now);
         this.aimMarker.scale.setScalar(scene.aimScale ?? 1);
+        // Harbor lamps blink once every 3 seconds.
+        const blink = (scene.now % 3000) < 400 ? 1 : 0.25;
+        for (const port of this.ports) {
+            port.lamp.material.opacity = blink;
+        }
 
         this.aimMarker.visible = scene.aim !== null;
         if (scene.aim) {
@@ -139,6 +180,9 @@ export class BridgeView {
         }
 
         this.placeCamera(scene.viewShip, scene.lookYaw);
+        for (const port of this.ports) {
+            port.label.visible = Math.hypot(port.x - this.camera.position.x, port.z - this.camera.position.z) < this.portLabelKm;
+        }
         this.sky.position.copy(this.camera.position);
         updateWater(this.water, this.camera, scene.now);
         this.renderer.render(this.scene, this.camera);
@@ -325,7 +369,6 @@ export class BridgeView {
         }
     }
 
-    // A column of water and a ring spreading out. A hit adds a fireball and black smoke.
     // Torpedoes: a small glow just above the water with a foam wake behind it.
     updateTorpedoes(torpedoes, now) {
         const seen = new Set();
@@ -352,6 +395,46 @@ export class BridgeView {
         }
     }
 
+    // Supply crates: a box in the crate's color bobbing on the swell, a glow above it so it
+    // shows from far away, and a faint circle showing how close you have to sail.
+    updateCrates(crates, now) {
+        const seen = new Set();
+        const size = this.shipLength * 0.3;
+        for (const crate of crates) {
+            seen.add(crate.id);
+            let entry = this.crates.get(crate.id);
+            if (!entry) {
+                const color = CRATES[crate.kind]?.color ?? "#ffffff";
+                const group = new THREE.Group();
+                const box = new THREE.Mesh(
+                    new THREE.BoxGeometry(size, size, size),
+                    new THREE.MeshStandardMaterial({ color, roughness: 0.7, emissive: color, emissiveIntensity: 0.25 }));
+                const glow = glowSprite(color, this.shipLength * 0.8);
+                glow.position.y = size * 2.2;
+                group.add(box, glow);
+                if (this.crateKm > 0) {
+                    group.add(flatRing(this.crateKm, color, 0.3));
+                }
+                group.position.set(crate.pos.x, 0, -crate.pos.y);
+                this.scene.add(group);
+                entry = { group, box, glow };
+                this.crates.set(crate.id, entry);
+            }
+            const t = now / 1000 + crate.id;
+            entry.box.position.y = size * (0.35 + 0.12 * Math.sin(t * 1.6));
+            entry.box.rotation.set(Math.sin(t * 0.9) * 0.15, t * 0.5, Math.sin(t * 1.1) * 0.12);
+            entry.glow.material.opacity = 0.55 + 0.25 * Math.sin(t * 3);
+        }
+        for (const [id, entry] of this.crates) {
+            if (!seen.has(id)) {
+                this.scene.remove(entry.group);
+                disposeTree(entry.group);
+                this.crates.delete(id);
+            }
+        }
+    }
+
+    // A column of water and a ring spreading out. A hit adds a fireball and black smoke.
     updateSplashes(splashes, now) {
         const seen = new Set();
         for (const splash of splashes) {

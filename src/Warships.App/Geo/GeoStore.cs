@@ -16,6 +16,9 @@ public class GeoStore(NpgsqlDataSource db)
     public QueryTimer SpawnQueries { get; } = new();
     public QueryTimer RadarChecks { get; } = new();
     public QueryTimer TorpedoChecks { get; } = new();
+    public QueryTimer PortChecks { get; } = new();
+    public QueryTimer CrateChecks { get; } = new();
+    public QueryTimer CrateSpawns { get; } = new();
 
     private readonly ConcurrentDictionary<string, string> _mapCache = new();
 
@@ -34,6 +37,7 @@ public class GeoStore(NpgsqlDataSource db)
         var dataFolder = Path.Combine(AppContext.BaseDirectory, "GeoData");
         var seasJson = await File.ReadAllTextAsync(Path.Combine(dataFolder, "seas.geojson"));
         var landJson = await File.ReadAllTextAsync(Path.Combine(dataFolder, "land.geojson"));
+        var portsJson = await File.ReadAllTextAsync(Path.Combine(dataFolder, "ports.geojson"));
 
         await using var connection = await db.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -78,6 +82,18 @@ public class GeoStore(NpgsqlDataSource db)
             ALTER TABLE ship_positions ADD COLUMN IF NOT EXISTS radar_m DOUBLE PRECISION NOT NULL DEFAULT 0;
             ALTER TABLE ship_positions ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT false;
 
+            -- Real harbors where ships repair (from Natural Earth, see tools/geodata/ports.sql).
+            -- town: where the port really is. dock: the nearest spot on the sea's open water.
+            CREATE TABLE IF NOT EXISTS ports (
+                id       INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                sea_id   TEXT NOT NULL,
+                name     TEXT NOT NULL,
+                town     GEOMETRY(Point, 4326) NOT NULL,
+                dock     GEOGRAPHY(Point, 4326) NOT NULL,
+                radius_m DOUBLE PRECISION NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ports_dock_idx ON ports USING GIST (dock);
+
             -- One row per player per game, for stats.
             CREATE TABLE IF NOT EXISTS lives (
                 id          INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -98,6 +114,7 @@ public class GeoStore(NpgsqlDataSource db)
             CREATE INDEX IF NOT EXISTS lives_username_idx ON lives (lower(username));
 
             TRUNCATE seas, water_parts, land, ship_positions;
+            TRUNCATE ports RESTART IDENTITY;
             """);
 
         await ExecuteAsync(connection, """
@@ -126,6 +143,28 @@ public class GeoStore(NpgsqlDataSource db)
             ANALYZE water_parts;
             """);
 
+        // The harbors. Each one's dock is on the sea's open water near the real port (see
+        // tools/geodata/ports.sql). A ship anywhere within radius_m of it is in port.
+        await using (var ports = new NpgsqlCommand("""
+            INSERT INTO ports (sea_id, name, town, dock, radius_m)
+            SELECT s.id, p.name, p.town, p.dock::geography, s.size_m * $2
+            FROM (
+                SELECT f -> 'properties' ->> 'sea' AS sea_id,
+                       f -> 'properties' ->> 'name' AS name,
+                       ST_SetSRID(ST_MakePoint((f -> 'properties' -> 'town' ->> 0)::float8,
+                                               (f -> 'properties' -> 'town' ->> 1)::float8), 4326) AS town,
+                       ST_SetSRID(ST_GeomFromGeoJSON(f ->> 'geometry'), 4326) AS dock
+                FROM jsonb_array_elements($1::jsonb -> 'features') f
+            ) p
+            JOIN seas s ON s.id = p.sea_id
+            ORDER BY s.id, p.name
+            """, connection))
+        {
+            ports.Parameters.AddWithValue(portsJson);
+            ports.Parameters.AddWithValue(Balance.DockRadius);
+            await ports.ExecuteNonQueryAsync();
+        }
+
         await transaction.CommitAsync();
     }
 
@@ -139,6 +178,22 @@ public class GeoStore(NpgsqlDataSource db)
             seas.Add(new Sea(reader.GetString(0), reader.GetString(1), reader.GetDouble(2)));
         }
         return seas;
+    }
+
+    public async Task<List<Port>> LoadPortsAsync()
+    {
+        await using var command = db.CreateCommand("""
+            SELECT id, sea_id, name, ST_X(dock::geometry), ST_Y(dock::geometry), ST_X(town), ST_Y(town)
+            FROM ports ORDER BY id
+            """);
+        await using var reader = await command.ExecuteReaderAsync();
+        var ports = new List<Port>();
+        while (await reader.ReadAsync())
+        {
+            ports.Add(new Port(reader.GetInt32(0), reader.GetString(1), reader.GetString(2),
+                new GeoPoint(reader.GetDouble(3), reader.GetDouble(4)), new GeoPoint(reader.GetDouble(5), reader.GetDouble(6))));
+        }
+        return ports;
     }
 
     // The sea's water, the land around it and its bounding box, as JSON for the browser.
@@ -309,12 +364,11 @@ public class GeoStore(NpgsqlDataSource db)
         await batch.ExecuteNonQueryAsync();
     });
 
-    // Every ship within `meters` of a point, measured on the Earth's surface.
-    // ST_DWithin on geography uses the GiST index, so this stays fast with many ships.
-    // Radar, every tick when limited radar is on: which enemy ships each team can see. A team sees a ship when it is
-    // within the radar range of any of the team's own ships, measured in real meters on the
-    // curved Earth (geography). Ships hidden by smoke are left out. The GiST index on
-    // ship_positions.pos turns each ship's "who is near me?" into an index lookup.
+    // Radar, every tick while limited radar is on: which enemy ships each team can see. A
+    // team sees a ship when it is within the radar range of any of the team's own ships,
+    // measured in real meters on the curved Earth (geography). Ships hidden by smoke are left
+    // out. The GiST index on ship_positions.pos turns each ship's "who is near me?" into an
+    // index lookup.
     public Task<List<(int TeamId, int ShipId)>> VisibleShipsAsync() => RadarChecks.Time(async () =>
     {
         await using var command = new NpgsqlCommand("""
@@ -365,6 +419,80 @@ public class GeoStore(NpgsqlDataSource db)
         return hits;
     });
 
+    // Repairs, 4 times a second: which ships are inside a harbor's circle of their own sea.
+    // Returns ship id -> port id.
+    public Task<Dictionary<int, int>> ShipsInPortAsync() => PortChecks.Time(async () =>
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT sp.ship_id, p.id
+            FROM ship_positions sp
+            JOIN ports p
+              ON p.sea_id = sp.sea_id
+             AND ST_DWithin(sp.pos, p.dock, p.radius_m)
+            """, await LoopConnectionAsync());
+        var inPort = new Dictionary<int, int>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            inPort[reader.GetInt32(0)] = reader.GetInt32(1);
+        }
+        return inPort;
+    });
+
+    // Supply crates, 4 times a second: the ships within reach of each crate, nearest first.
+    // One query for every crate in every sea.
+    public Task<List<(int CrateId, int ShipId)>> CratesReachedAsync(
+        IReadOnlyList<(int CrateId, string SeaId, GeoPoint Spot, double Meters)> crates) => CrateChecks.Time(async () =>
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT c.id, sp.ship_id
+            FROM unnest($1::integer[], $2::text[], $3::float8[], $4::float8[], $5::float8[])
+                AS c (id, sea, lon, lat, meters)
+            JOIN ship_positions sp
+              ON sp.sea_id = c.sea
+             AND ST_DWithin(sp.pos, ST_SetSRID(ST_MakePoint(c.lon, c.lat), 4326)::geography, c.meters)
+            ORDER BY c.id, ST_Distance(sp.pos, ST_SetSRID(ST_MakePoint(c.lon, c.lat), 4326)::geography)
+            """, await LoopConnectionAsync());
+        command.Parameters.Add(new NpgsqlParameter { Value = crates.Select(c => c.CrateId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = crates.Select(c => c.SeaId).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = crates.Select(c => c.Spot.Lon).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = crates.Select(c => c.Spot.Lat).ToArray() });
+        command.Parameters.Add(new NpgsqlParameter { Value = crates.Select(c => c.Meters).ToArray() });
+        var reached = new List<(int, int)>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            reached.Add((reader.GetInt32(0), reader.GetInt32(1)));
+        }
+        return reached;
+    });
+
+    // Where the next supply crate floats: 10 random spots on the sea's water (the same
+    // ST_GeneratePoints as spawning), minus any within `clearMeters` of a ship, then one at
+    // random. Null if every spot was too close to a ship (try again later). Runs off the
+    // game loop.
+    public Task<GeoPoint?> CrateSpotAsync(string seaId, double clearMeters) => InBackgroundSlot(() => CrateSpawns.Time(async () =>
+    {
+        await using var command = db.CreateCommand("""
+            WITH candidates AS (
+                SELECT (ST_Dump(ST_GeneratePoints(water, 10))).geom AS point FROM seas WHERE id = $1
+            )
+            SELECT ST_X(c.point), ST_Y(c.point)
+            FROM candidates c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM ship_positions sp
+                WHERE sp.sea_id = $1 AND ST_DWithin(sp.pos, c.point::geography, $2))
+            ORDER BY random()
+            LIMIT 1
+            """);
+        command.Parameters.AddWithValue(seaId);
+        command.Parameters.AddWithValue(clearMeters);
+        await using var reader = await command.ExecuteReaderAsync();
+        return await reader.ReadAsync() ? new GeoPoint(reader.GetDouble(0), reader.GetDouble(1)) : (GeoPoint?)null;
+    }));
+
+    // Every ship within `meters` of a point, measured on the Earth's surface.
+    // ST_DWithin on geography uses the GiST index, so this stays fast with many ships.
     public Task<List<int>> ShipsWithinAsync(string seaId, GeoPoint point, double meters) => SplashQueries.Time(async () =>
     {
         await using var command = new NpgsqlCommand("""

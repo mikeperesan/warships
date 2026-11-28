@@ -3,7 +3,7 @@ import { Radar } from "./radar.js";
 import { Lobby } from "./lobby.js";
 import { Chat } from "./chat.js";
 import { setUpAudio, sounds, isMuted, setMuted } from "./audio.js";
-import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor } from "./geo.js";
+import { Projection, bearing, distanceKm, lerpHeading, FRIENDLY_COLOR, teamColor, CRATES } from "./geo.js";
 
 // The server sends the game state 20 times a second. Ships glide between updates.
 const TICK_MS = 50;
@@ -24,6 +24,7 @@ const ui = {
     seaName: $("sea-name"),
     teamName: $("team-name"),
     banner: $("banner"),
+    boosts: $("boosts"),
     feed: $("feed"),
     lookAhead: $("look-ahead"),
     heading: $("heading"),
@@ -142,6 +143,12 @@ async function startBattle(message) {
         abilityReadyAt: 0,      // when your ship's ability can be used again
         heavyArmed: false,      // battleship: the next shot is a heavy shell
         torpedoes: new Map(),
+        ports: message.ports,   // real harbors: [{ id, name, at: [lon, lat], town: [lon, lat] }]
+        crates: [],             // supply crates floating right now
+        reloadMs: message.rules.reloadMs,   // your last reload (half as long with ammunition)
+        repairAt: null,         // when your ship's next hit is mended in port, or null
+        ammoUntil: 0,           // crate boosts on your ship: when they run out
+        coalUntil: 0,
         rules: message.rules,
         classes: message.classes,
         ships: new Map(),
@@ -180,7 +187,10 @@ async function startBattle(message) {
     }
     battle.projection = new Projection(map.bbox);
     battle.wholeSeaKm = 2 * Math.hypot(battle.projection.halfWidthKm, battle.projection.halfHeightKm);
-    battle.view = new BridgeView(ui.view, map, battle.projection, battle.rules);
+    battle.portsKm = battle.ports.map(port => ({
+        id: port.id, name: port.name, ...battle.projection.toKm(...port.at), town: battle.projection.toKm(...port.town),
+    }));
+    battle.view = new BridgeView(ui.view, map, battle.projection, battle.rules, battle.portsKm);
     battle.radar = new Radar(ui.radar, map, battle.projection);
 }
 
@@ -233,6 +243,7 @@ function showTutorialOnce() {
             ["Aim", "Drag the view, or tap the sea or the radar. Your guns point where you look."],
             ["Fire", "Hold the red button. The longer you hold, the farther it flies. Let go to fire."],
             ["Ability", "Tap the ability button: a heavy shell, a torpedo or a smoke screen, depending on your ship."],
+            ["Supplies", "Sail over a floating crate for a repair, faster reloads or speed. Damaged? Stop in a harbor (⚓ on the radar) to mend your hull."],
         ]
         : [
             ["Steer", "Hold A or D, or the ◀ Port and Starboard ▶ buttons."],
@@ -240,6 +251,7 @@ function showTutorialOnce() {
             ["Aim", "Drag the view, or click the sea or the radar. Your guns point where you look."],
             ["Fire", "Hold Space. The longer you hold, the farther it flies. Let go to fire."],
             ["Ability", "E: a heavy shell (battleship), a torpedo (destroyer) or a smoke screen (patrol boat)."],
+            ["Supplies", "Sail over a floating crate for a repair, faster reloads or speed. Damaged? Stop in a harbor (⚓ on the radar) to mend your hull."],
         ];
     if (battle?.rules.limitedRadar) {
         steps.push(["Radar", "You only see enemies inside your team's radar circles. The patrol boat sees farthest."]);
@@ -289,6 +301,12 @@ function showResults(message) {
     if (s.seasRuled > 0) {
         rows.push(["Times your team ruled the sea", s.seasRuled]);
     }
+    if (s.cratesTaken > 0) {
+        rows.push(["Supply crates", s.cratesTaken]);
+    }
+    if (s.hitsRepaired > 0) {
+        rows.push(["Hits repaired", s.hitsRepaired]);
+    }
     ui.resultsTitle.textContent = message.teamSunk ? `${message.team} was sunk` : "You left the battle";
     ui.stats.replaceChildren(...rows.flatMap(([label, value]) => [element("dt", label), element("dd", String(value))]));
     ui.results.hidden = false;
@@ -308,10 +326,12 @@ function applyState(message) {
         battle.teams = message.teams;
     }
 
-    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke]
+    // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground, smoke, port]
     // With limited radar these are your team's ships and the enemies your team can see.
+    // port: the id of the harbor the ship is in, 0 at sea.
+    const healthBefore = battle.ships.get(battle.myShipId)?.health;
     const present = new Set();
-    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, aground, smoke] of message.ships) {
+    for (const [id, captain, team, classIndex, lon, lat, heading, throttle, health, protectedFlag, aground, smoke, port] of message.ships) {
         present.add(id);
         const previous = battle.ships.get(id);
         const from = previous ? interpolate(previous, now) : { lon, lat, heading };
@@ -320,6 +340,7 @@ function applyState(message) {
             protected: protectedFlag === 1,
             aground: aground === 1,
             smoke: smoke === 1,
+            port,
             fromLon: from.lon,
             fromLat: from.lat,
             fromHeading: from.heading,
@@ -335,6 +356,13 @@ function applyState(message) {
         battle.alive = false;
         setRudder(0);
     }
+    const mine = battle.ships.get(battle.myShipId);
+    if (mine && healthBefore !== undefined && mine.health > healthBefore) {
+        sounds.repair(1);
+        if (mine.port) {
+            showFeed(`Hit repaired in ${portName(mine.port)}.`);
+        }
+    }
 
     for (const shot of message.shots ?? []) {
         // A missile from a ship your radar can't see comes without a starting point: you
@@ -343,6 +371,7 @@ function applyState(message) {
         soundAt(shot.from, shot.ship === battle.myShipId ? 1 : 0.6, sounds.fire);
         if (shot.ship === battle.myShipId) {
             battle.reloadUntil = now + shot.reloadMs;
+            battle.reloadMs = shot.reloadMs;
         }
     }
     for (const splash of message.splashes ?? []) {
@@ -369,6 +398,31 @@ function applyState(message) {
     if (message.victory) {
         showVictory(message.victory);
     }
+
+    // Supply crates: [id, lon, lat, kind], and who just took one.
+    battle.crates = (message.crates ?? []).map(([id, lon, lat, kind]) => ({ id, lon, lat, kind }));
+    for (const pickup of message.pickups ?? []) {
+        const crate = CRATES[pickup.kind];
+        if (pickup.ship === battle.myShipId) {
+            showFeed(`${crate.name}: ${crate.does}!`);
+            sounds.pickup(1);
+            buzz(60);
+            if (pickup.kind === "ammo") {
+                battle.reloadUntil = now;   // reloaded at once
+            }
+        } else if (pickup.team === battle.team.id) {
+            showFeed(`${pickup.captainName} picked up ${crate.name.toLowerCase()}.`);
+        } else {
+            showFeed(`${pickup.captainName} grabbed ${crate.name.toLowerCase()}.`);
+        }
+    }
+
+    // Your ship's repairs in port and crate boosts, by the server's clock.
+    const repairMs = message.repairs?.[battle.myShipId];
+    battle.repairAt = repairMs === undefined ? null : now + repairMs;
+    const [ammoMs, coalMs] = message.boosts?.[battle.myShipId] ?? [0, 0];
+    battle.ammoUntil = now + ammoMs;
+    battle.coalUntil = now + coalMs;
 
     // Torpedoes: [id, lon, lat, heading, team]. Between messages they run on (see draw).
     battle.torpedoes = new Map((message.torpedoes ?? []).map(([id, lon, lat, heading, team]) =>
@@ -477,7 +531,9 @@ function draw() {
     const own = ships.find(ship => ship.own);
     const aim = own && battle.charge !== null ? landingSpot(own, chargeDistanceKm(now)) : null;
 
-    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim, torpedoes,
+    const crates = battle.crates.map(crate => ({ ...crate, pos: projection.toKm(crate.lon, crate.lat) }));
+
+    battle.view.render({ now, ships, viewShip, lookYaw: battle.lookYaw, missiles, splashes, aim, torpedoes, crates,
         aimScale: battle.heavyArmed ? heavyScale : 1 });
     if (viewShip) {
         battle.radar.render({
@@ -496,6 +552,9 @@ function draw() {
             aimSplashKm: (battle.rules.splashRadiusMeters / 1000) * (battle.heavyArmed ? heavyScale : 1),
             torpedoes,
             radarRings,
+            ports: battle.portsKm,
+            dockKm: battle.rules.dockRadiusMeters / 1000,
+            crates,
         });
     }
 
@@ -529,7 +588,7 @@ function updatePanels(now, ships, viewShip) {
     ui.chargeBar.style.width = `${chargeFraction * 100}%`;
 
     const reloadLeft = Math.max(0, battle.reloadUntil - now);
-    ui.reloadBar.style.width = `${100 - (reloadLeft / battle.rules.reloadMs) * 100}%`;
+    ui.reloadBar.style.width = `${100 - Math.min(1, reloadLeft / battle.reloadMs) * 100}%`;
     ui.fireButton.disabled = !own || (reloadLeft > 0 && !charging) || battle.over;
     setText(ui.fireButton,
         charging ? "Release to fire"
@@ -548,6 +607,21 @@ function updatePanels(now, ships, viewShip) {
         setText(ui.hull, "■".repeat(own.health) + "□".repeat(own.maxHealth - own.health));
     } else {
         setText(ui.hull, "Sunk");
+    }
+
+    // Crate boosts that are still running, with the seconds left.
+    const boosts = [];
+    if (own && battle.ammoUntil > now) {
+        boosts.push(["ammo", `${CRATES.ammo.name} ${Math.ceil((battle.ammoUntil - now) / 1000)} s`]);
+    }
+    if (own && battle.coalUntil > now) {
+        boosts.push(["coal", `${CRATES.coal.name} ${Math.ceil((battle.coalUntil - now) / 1000)} s`]);
+    }
+    const boostText = boosts.map(([, text]) => text).join("|");
+    if (ui.boosts.dataset.text !== boostText) {
+        ui.boosts.dataset.text = boostText;
+        ui.boosts.replaceChildren(...boosts.map(([kind, text]) => element("span", text, kind)));
+        ui.boosts.hidden = boosts.length === 0;
     }
 
     const rangeKm = rangeOptions()[battle.rangeIndex];
@@ -582,6 +656,12 @@ function updatePanels(now, ships, viewShip) {
         banner = battle.rules.limitedRadar
             ? "Smoke screen: enemy radar can't see you and shells can't hit you. Firing gives you away."
             : "Smoke screen: shells and torpedoes can't hit you. Firing gives you away.";
+    } else if (own.port) {
+        const name = portName(own.port);
+        banner = own.health >= own.maxHealth ? `In ${name} harbor. Your hull is whole.`
+            : battle.repairAt !== null ? `Repairing in ${name}: one hit mended in ${Math.max(0, (battle.repairAt - now) / 1000).toFixed(1)} s. Getting hit starts it again.`
+                : own.throttle > 0 ? `In ${name} harbor: stop to repair.`
+                    : `In ${name} harbor.`;
     } else if (own.protected) {
         banner = "Spawn protection: you can't be hit until it ends or you fire.";
     }
@@ -879,7 +959,7 @@ function releaseCharge() {
     send(battle.heavyArmed ? { type: "fire", at: [spot.lon, spot.lat], heavy: true } : { type: "fire", at: [spot.lon, spot.lat] });
     battle.heavyArmed = false;
     // Assume it fired. The server's shot message sets the exact reload time.
-    battle.reloadUntil = now + battle.rules.reloadMs;
+    battle.reloadUntil = now + (now < battle.ammoUntil ? battle.rules.reloadMs / 2 : battle.rules.reloadMs);
 }
 
 function cancelCharge() {
@@ -932,6 +1012,10 @@ function showSoundSetting() {
 // A short buzz on phones that can (Android). iPhones ignore it.
 function buzz(pattern) {
     navigator.vibrate?.(pattern);
+}
+
+function portName(id) {
+    return battle.ports.find(port => port.id === id)?.name ?? "port";
 }
 
 function showFeed(text) {

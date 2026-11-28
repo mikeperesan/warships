@@ -1,9 +1,10 @@
-import { forEachPolygon } from "./geo.js";
+import { forEachPolygon, drawAnchor, drawCrate, PORT_COLOR } from "./geo.js";
 
 // The ship's radar: a round scope centered on your ship, with your heading pointing up
-// (the same way the 3D view faces when you look ahead). Shows coastlines, your team's
-// radar coverage (dashed circles), every ship your team can see, missiles in the air and
-// where they'll land, and torpedoes. Tap it to aim.
+// (the same way the 3D view faces when you look ahead). Shows coastlines, harbors (an
+// anchor, and the circle to stop in for repairs), supply crates, your team's radar coverage
+// (dashed circles), every ship your team can see, missiles in the air and where they'll
+// land, and torpedoes. Tap it to aim.
 export class Radar {
     constructor(canvas, map, projection) {
         this.canvas = canvas;
@@ -76,6 +77,11 @@ export class Radar {
 
         this.drawRings(rangeKm);
         this.drawSweep(now);
+        this.drawPorts(scene.ports ?? [], scene.dockKm ?? 0, rangeKm <= scene.labelRangeKm);
+        for (const crate of scene.crates ?? []) {
+            const p = this.toScreen(crate.pos);
+            drawCrate(c, p.x, p.y, 4.5, crate.kind);
+        }
 
         // Your team's radar coverage: enemies outside every dashed circle are invisible.
         c.setLineDash([5, 5]);
@@ -175,6 +181,33 @@ export class Radar {
         c.fillStyle = "#9be7a8";
         c.font = "bold 11px system-ui, sans-serif";
         c.fillText("N", this.cx + Math.sin(north) * (this.radius - 9), this.cy - Math.cos(north) * (this.radius - 9) + 4);
+    }
+
+    // Harbors: an anchor, the circle to stop in for repairs, and (zoomed in) the name.
+    drawPorts(ports, dockKm, names) {
+        const c = this.context;
+        c.font = "9px system-ui, sans-serif";
+        c.textAlign = "center";
+        for (const port of ports) {
+            const p = this.toScreen(port);
+            if (Math.hypot(p.x - this.cx, p.y - this.cy) > this.radius + dockKm * this.scale + 10) {
+                continue;
+            }
+            c.strokeStyle = "rgba(127, 216, 255, 0.55)";
+            c.lineWidth = 1;
+            c.setLineDash([2, 3]);
+            c.beginPath();
+            c.arc(p.x, p.y, Math.max(6, dockKm * this.scale), 0, 2 * Math.PI);
+            c.stroke();
+            c.setLineDash([]);
+            c.strokeStyle = PORT_COLOR;
+            c.lineWidth = 1.4;
+            drawAnchor(c, p.x, p.y, 11);
+            if (names) {
+                c.fillStyle = PORT_COLOR;
+                c.fillText(port.name, p.x, p.y + 16);
+            }
+        }
     }
 
     drawRings(rangeKm) {

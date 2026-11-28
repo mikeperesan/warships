@@ -47,6 +47,7 @@ Plain `docker compose up` doesn't start the bots.
 | `src/Warships.App/Geo/GeoStore.cs` | Every PostGIS query the game makes |
 | `src/Warships.App/GeoData/` | Map data (seas and coastlines), loaded into PostGIS on startup |
 | `src/Warships.App/wwwroot/js/` | The browser side: `game.js` (networking, controls), `lobby.js` (seas and teams), `globe.js` (the spinning Earth on the home page), `bridge-view.js` (3D battle view), `radar.js`, `chat.js` |
+| `src/Warships.App/wwwroot/screen.html`, `stats.html` | The big screen for a projector and the live stats page (`js/screen.js`, `js/stats.js`, `js/live-stats.js`) |
 | `src/Warships.App/wwwroot/data/world-land.json` | World coastlines for the globe ([Natural Earth](https://www.naturalearthdata.com/) 1:110m land, public domain) |
 | `src/Warships.App/wwwroot/lib/three/` | [three.js](https://threejs.org/) 0.187 (MIT license), the 3D library, served from our own server |
 | `tools/geodata/prepare.sql` | How the map data was made from Natural Earth |
@@ -90,6 +91,14 @@ How it works:
 - **Who is in which room:** players never choose a room. Once a second, the chat server asks the app who is on which team and looking at which sea (`/internal/rooms`). The app only answers that on its second port, 8081, which nginx never sends anything to, so browsers can't reach it. A team's room closes when the team is gone.
 - **Limits:** messages are up to 200 characters, and each player can send 5 in a row, then one every 2 seconds. Line breaks become spaces, and characters that reverse the direction of text are removed. Each room keeps its last 30 messages in memory for players who arrive later; chat isn't saved in the database. The page shows messages with `textContent`, never as HTML.
 
+## Big screen and live stats
+
+- **Big screen** (`/screen.html`, for a projector): the whole sea, live, with every ship, missile, splash and sinking, the teams at sea and the best captains, a QR code with the site's address to scan and join, and the PostGIS timings along the bottom. It shows the event sea (or else the busiest sea), with buttons for the others.
+  - Log in on the projector's computer with an account just for the screen. Each account plays one game at a time, so playing on that account somewhere else stops the screen.
+  - It watches through the game's WebSocket with a `spectate` command. A screen has no ship, so it can't steer or fire, and it isn't in any chat room.
+  - The QR code comes from `/api/join-qr.svg`, which the app makes with [QRCoder](https://github.com/codebude/QRCoder) (MIT license).
+- **Live stats** (`/stats.html`): Objective 4 evidence while the game runs. Every second it reads `/api/stats` and shows how many times each PostGIS query ran in the last second and how long it took, next to the averages since the app started, with the last 2 minutes as small charts.
+
 ## How accounts work
 
 - nginx sends `/register`, `/login` and `/logout` to the auth server. Every other request goes to the app, so the app never sees a password.
@@ -128,7 +137,7 @@ For a room full of first-time players, two optional settings in the server's `.e
 - `EVENT_SEA`: the sea every **Quick Play** goes to: `med`, `caribbean`, `north` or `scs`. Without it, Quick Play picks the busiest sea.
 - `EVENT_COUNTDOWN`: how many seconds a team waits in port for more captains before it sets sail (normally 60).
 
-For example, `EVENT_SEA=med` and `EVENT_COUNTDOWN=20`, then run the command from step 5 again. Remove both lines (and run it again) to go back to normal play. Quick Play puts each player on the fullest team still in port that has a free ship, or starts a new team, so teams fill up and set sail quickly.
+For example, `EVENT_SEA=med` and `EVENT_COUNTDOWN=20`, then run the command from step 5 again. Put `/screen.html` on the projector (see "Big screen and live stats" below). Remove both lines (and run it again) to go back to normal play. Quick Play puts each player on the fullest team still in port that has a free ship, or starts a new team, so teams fill up and set sail quickly.
 
 Notes:
 
@@ -149,7 +158,7 @@ What PostGIS does, all in `src/Warships.App/Geo/GeoStore.cs`:
 - **Where a team starts.** `ST_GeneratePoints` picks 40 random spots on the water. The game keeps the 12 farthest from every ship already in the sea (`ST_Distance` on `geography`) and gives the team's ships random spots among those.
 - **Fair rules on any sea.** Each sea's size (the square root of `ST_Area` of its water, in square meters) scales ship speed, gun range and splash radius.
 
-**Evidence:** `/api/stats` reports live timings for each kind of query. In a test with 42 simulated captains (14 teams) fighting in the Mediterranean:
+**Evidence:** `/api/stats` reports live timings for each kind of query, and `/stats.html` shows them as they change. In a test with 42 simulated captains (14 teams) fighting in the Mediterranean:
 
 | | Average |
 | --- | --- |

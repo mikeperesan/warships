@@ -44,6 +44,9 @@ public class QueryTimer
             return new
             {
                 count = _count,
+                // The running total lets the stats pages work out the average over just the
+                // last second: (change in totalMs) / (change in count).
+                totalMs = Math.Round(_totalMs, 1),
                 averageMs = _count == 0 ? 0 : Math.Round(_totalMs / _count, 2),
                 lastMs = Math.Round(_lastMs, 2),
                 maxMs = Math.Round(_maxMs, 2),

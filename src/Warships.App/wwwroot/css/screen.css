@@ -1,0 +1,399 @@
+/* The big screen (screen.html) and the stats page (stats.html). Colors come from site.css. */
+
+body.dashboard {
+    overflow: hidden;
+}
+
+/* ---- Big screen: map on the left, join and scores on the right, stats along the bottom ---- */
+
+.screen {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(19rem, 26rem);
+    grid-template-rows: minmax(0, 1fr) auto;
+    height: 100vh;
+}
+
+.screen-map {
+    position: relative;
+    min-height: 0;
+    background: #071a28;
+}
+
+#sea-map {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
+.screen-title {
+    position: absolute;
+    top: 1rem;
+    left: 1.4rem;
+    pointer-events: none;
+    text-shadow: 0 1px 4px #000;
+}
+
+.screen-title h1 {
+    margin: 0;
+    font-size: 2rem;
+}
+
+.screen-title p {
+    margin: 0.2rem 0 0;
+}
+
+.screen-seas {
+    position: absolute;
+    top: 1rem;
+    right: 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.4rem;
+    max-width: 60%;
+}
+
+.screen-seas button {
+    font-size: 0.85rem;
+    padding: 0.25rem 0.6rem;
+}
+
+/* Who sank whom, newest on top. */
+.screen-feed {
+    position: absolute;
+    left: 1.2rem;
+    bottom: 1rem;
+    display: grid;
+    gap: 0.3rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 1.05rem;
+}
+
+.screen-feed li {
+    padding: 0.25rem 0.6rem;
+    background: rgba(6, 20, 31, 0.8);
+    border-radius: 6px;
+}
+
+.screen-login {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: min(28rem, calc(100% - 2rem));
+    padding: 1.2rem 1.5rem;
+    background: rgba(6, 20, 31, 0.95);
+    border: 1px solid var(--accent);
+    border-radius: 12px;
+}
+
+.screen-login h2 {
+    margin-top: 0;
+}
+
+.screen-side {
+    padding: 1.2rem 1.4rem;
+    overflow-y: auto;
+    background: #0a2235;
+    border-left: 1px solid var(--panel-border);
+}
+
+.screen-side h2 {
+    margin: 1.4rem 0 0.5rem;
+    font-size: 1.1rem;
+}
+
+/* The QR code is the biggest thing on the side: people scan it from their seats. */
+.join {
+    display: grid;
+    gap: 0.8rem;
+    padding: 1rem;
+    background: var(--panel);
+    border: 1px solid var(--accent);
+    border-radius: 12px;
+    text-align: center;
+}
+
+.join img {
+    width: 100%;
+    max-width: 17rem;
+    margin: 0 auto;
+    border-radius: 6px;
+}
+
+.join p {
+    margin: 0.2rem 0;
+}
+
+.join-step {
+    font-size: 1.5rem;
+    font-weight: 700;
+    color: var(--accent);
+}
+
+.join-url {
+    font-size: 1.3rem;
+    font-weight: 600;
+}
+
+.screen-list {
+    display: grid;
+    gap: 0.35rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.screen-list li {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.screen-list li.sunk {
+    opacity: 0.55;
+}
+
+.screen-list .score {
+    margin-left: auto;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.afloat {
+    color: var(--ink);
+    letter-spacing: 0.1em;
+}
+
+/* A name with a dot in its team's color. */
+.who {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-weight: 600;
+}
+
+.dot {
+    width: 0.7rem;
+    height: 0.7rem;
+    flex: none;
+    border-radius: 50%;
+    background: #8aa3b4;
+}
+
+.screen-stats {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 1.2rem;
+    padding: 0.6rem 1.4rem;
+    background: #0a1a26;
+    border-top: 1px solid var(--panel-border);
+}
+
+/* ---- Stat tiles: a label, a big number, a note (both pages) ---- */
+
+.tiles {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    gap: 0.6rem 1.8rem;
+}
+
+.tile {
+    display: grid;
+    gap: 0.1rem;
+    min-width: 7.5rem;
+}
+
+.tile .value {
+    font-size: 1.5rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.tile .note {
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+
+/* Small screens (opening the big screen on a phone): stack everything and let it scroll. */
+@media (max-width: 860px) {
+    body.dashboard {
+        overflow: auto;
+    }
+
+    .screen {
+        grid-template-columns: 1fr;
+        grid-template-rows: 60vh auto auto;
+        height: auto;
+    }
+
+    .screen-side {
+        border-left: 0;
+    }
+}
+
+/* ---- Live stats page ---- */
+
+main.stats-page {
+    max-width: 64rem;
+}
+
+.stats-page h1 {
+    margin-bottom: 0.3rem;
+}
+
+.stats-tiles {
+    margin: 1.4rem 0;
+    padding: 1rem 1.2rem;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+}
+
+.stats-tiles .tile {
+    flex: 1 1 10rem;
+}
+
+.stats-tiles .value {
+    font-size: 2.2rem;
+}
+
+.stats-card {
+    margin: 1.4rem 0;
+    padding: 1rem 1.2rem;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+}
+
+.stats-card h2 {
+    margin-top: 0;
+}
+
+.chart-wrap {
+    position: relative;
+}
+
+.chart {
+    width: 100%;
+    cursor: crosshair;
+}
+
+.chart svg {
+    display: block;
+}
+
+/* One series in the accent color; grid and axes stay quiet. */
+.chart .grid {
+    stroke: rgba(159, 188, 208, 0.18);
+    stroke-width: 1;
+}
+
+.chart .axis,
+.stats-table .axis {
+    fill: var(--muted);
+    font-size: 11px;
+}
+
+.chart .axis.right {
+    text-anchor: end;
+}
+
+.chart .line,
+.stats-table .line {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+
+.stats-table .line.thin {
+    stroke-width: 1.5;
+}
+
+.chart .wash {
+    fill: var(--accent);
+    opacity: 0.1;
+}
+
+.chart .end,
+.stats-table .end {
+    fill: var(--accent);
+    stroke: #0b2133;
+    stroke-width: 2;
+}
+
+.chart .crosshair {
+    stroke: var(--ink);
+    stroke-width: 1;
+    opacity: 0.6;
+}
+
+.chart-tooltip {
+    position: absolute;
+    top: 0;
+    display: grid;
+    padding: 0.35rem 0.6rem;
+    background: #06141f;
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    pointer-events: none;
+}
+
+.chart-tooltip strong {
+    font-size: 1.05rem;
+}
+
+.chart-tooltip span {
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+
+.table-wrap {
+    overflow-x: auto;
+}
+
+.stats-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.stats-table th,
+.stats-table td {
+    padding: 0.5rem 0.6rem;
+    border-bottom: 1px solid var(--panel-border);
+    text-align: left;
+    vertical-align: middle;
+}
+
+.stats-table thead th {
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.stats-table th[scope="row"] {
+    font-weight: 400;
+}
+
+.query-name {
+    display: grid;
+}
+
+.stats-table .note {
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+
+.stats-table .number {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}

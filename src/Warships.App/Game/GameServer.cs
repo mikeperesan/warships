@@ -144,6 +144,12 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 case "quickplay":
                     _inbox.Enqueue(() => QuickPlay(connection));
                     break;                
+                case "spectate":
+                    var spectateSea = message.TryGetProperty("sea", out var shown) && shown.ValueKind == JsonValueKind.String
+                        ? shown.GetString()
+                        : null;
+                    _inbox.Enqueue(() => Spectate(connection, spectateSea));
+                    break;
                 case "leave":
                     _inbox.Enqueue(() => Leave(connection));
                     break;
@@ -227,6 +233,14 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             foreach (var connection in _connections.Values)
             {
                 SendLobbyView(connection);
+            }
+            foreach (var sea in _seas.Values.Where(sea => sea.Spectators.Count > 0))
+            {
+                var scoreboard = ScoreboardMessage(sea, now);
+                foreach (var screen in sea.Spectators)
+                {
+                    screen.Send(scoreboard);
+                }
             }
             _nextLobbyUpdate = now + TimeSpan.FromSeconds(1);
         }
@@ -363,6 +377,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
 
     private void Disconnect(PlayerConnection connection)
     {
+        StopSpectating(connection);
         if (connection.Player is not null)
         {
             RemovePlayer(connection.Player, GameClock.Now, sendResults: false);
@@ -411,6 +426,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
         }
 
         var player = new Player(connection, team, shipClass);
+        StopSpectating(connection);
         team.Crew[shipClass.Id] = player;
         connection.Player = player;
         connection.Watching = sea;
@@ -427,9 +443,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
          return;
      }
 
-     var sea = _eventSea is not null && _seas.TryGetValue(_eventSea, out var eventSea)
-         ? eventSea
-         : _seas.Values.OrderByDescending(s => s.Teams.Sum(team => team.Crew.Count)).ThenBy(s => s.Name).First();
+     var sea = DefaultSea();
      var team = sea.Teams
          .Where(t => t.State == TeamState.Forming && !t.IsFull)
          .OrderByDescending(t => t.Crew.Count)
@@ -439,6 +453,34 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
      var shipClass = Balance.Classes.First(c => team is null || !team.Crew.ContainsKey(c.Id));
      Join(connection, sea.Id, team?.Id, shipClass.Id);
  }
+    // The event sea if one is set, so a whole audience ends up in the same battle, and
+    // otherwise the busiest sea. Used by Quick Play and by big screens.
+    private Sea DefaultSea() => _eventSea is not null && _seas.TryGetValue(_eventSea, out var eventSea)
+        ? eventSea
+        : _seas.Values.OrderByDescending(s => s.Teams.Sum(team => team.Crew.Count)).ThenBy(s => s.Name).First();
+
+    // A big screen (screen.html) shows one whole sea: it gets the same state players at
+    // sea get 20 times a second, plus a scoreboard once a second. It only watches: it has
+    // no ship, so ship commands from it go nowhere. No sea id = the default sea.
+    private void Spectate(PlayerConnection connection, string? seaId)
+    {
+        if (!IsCurrent(connection) || connection.Player is not null)
+        {
+            return;
+        }
+        var sea = seaId is not null && _seas.TryGetValue(seaId, out var chosen) ? chosen : DefaultSea();
+        StopSpectating(connection);
+        connection.Spectating = sea;
+        sea.Spectators.Add(connection);
+        connection.Send(SpectatingMessage(sea));
+    }
+
+    private static void StopSpectating(PlayerConnection connection)
+    {
+        connection.Spectating?.Spectators.Remove(connection);
+        connection.Spectating = null;
+    }
+
     // Leave your team: in port, just step off. At sea (or watching after sinking), your
     // ship leaves the game and you get your results.
     private void Leave(PlayerConnection connection)
@@ -557,6 +599,8 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
             shipClass = ship.Class.Name,
             by = sinker.UserId,
             byName = sinker.Username,
+            team = captain.Team.Id,      // for the big screen's colors
+            byTeam = sinker.Team.Id,
         });
 
         if (captain.Team.IsSunk)
@@ -632,7 +676,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
     // [id, captain, team, class, lon, lat, heading, throttle, health, protected, aground]
     private void BroadcastState(Sea sea, TimeSpan now)
     {
-        var recipients = sea.PlayersAtSea.Select(player => player.Connection).ToList();
+        var recipients = sea.PlayersAtSea.Select(player => player.Connection).Concat(sea.Spectators).ToList();
         if (recipients.Count == 0 && sea.Departures.Count == 0)
         {
             return;
@@ -714,6 +758,62 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger, IConfiguration
                 SendLobbyView(connection);
             }
         }
+    }
+
+    // What a big screen needs before the first state message: the sea, its rules, and who
+    // is at sea (later changes come with the state messages, like for players).
+    private static byte[] SpectatingMessage(Sea sea)
+    {
+        var teams = sea.Teams.Where(team => team.State == TeamState.AtSea).ToList();
+        return Json(new
+        {
+            type = "spectating",
+            sea = new { id = sea.Id, name = sea.Name },
+            rules = new { splashRadiusMeters = sea.SplashRadiusMeters, gunRangeMeters = sea.GunRangeMeters },
+            classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health }),
+            teams = teams.ToDictionary(team => team.Id.ToString(), team => new { name = team.Name, color = team.Color }),
+            players = teams.SelectMany(team => team.Crew.Values)
+                .ToDictionary(player => player.UserId.ToString(), player => player.Username),
+        });
+    }
+
+    // Once a second for big screens: each team at sea, the best captains there, and the
+    // teams waiting in port.
+    private static byte[] ScoreboardMessage(Sea sea, TimeSpan now)
+    {
+        var atSea = sea.Teams.Where(team => team.State == TeamState.AtSea).ToList();
+        var inPort = sea.Teams.Where(team => team.State == TeamState.Forming).ToList();
+        return Json(new
+        {
+            type = "scoreboard",
+            teams = atSea
+                .Select(team => new
+                {
+                    id = team.Id,
+                    name = team.Name,
+                    color = team.Color,
+                    afloat = team.Crew.Values.Count(player => player.Ship is not null),
+                    sunk = team.Crew.Values.Sum(player => player.ShipsSunk),
+                })
+                .OrderByDescending(team => team.afloat).ThenByDescending(team => team.sunk).ThenBy(team => team.id),
+            captains = atSea.SelectMany(team => team.Crew.Values)
+                .OrderByDescending(player => player.ShipsSunk).ThenByDescending(player => player.Hits).ThenBy(player => player.Username)
+                .Take(8)
+                .Select(player => new
+                {
+                    name = player.Username,
+                    color = player.Team.Color,
+                    sunk = player.ShipsSunk,
+                    hits = player.Hits,
+                    afloat = player.Ship is not null,
+                }),
+            port = new
+            {
+                teams = inPort.Count,
+                captains = inPort.Sum(team => team.Crew.Count),
+                nextLaunchMs = inPort.Count == 0 ? (double?)null : inPort.Min(team => Math.Max(0, (team.LaunchAt - now).TotalMilliseconds)),
+            },
+        });
     }
 
     private byte[] SeasMessage() => Json(new

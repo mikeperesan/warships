@@ -14,6 +14,7 @@ public class Sea(string id, string name, double sizeMeters)
     public List<Team> Teams { get; } = [];                  // in port and at sea
     public Dictionary<int, Ship> Ships { get; } = [];       // afloat, by ship id
     public List<Missile> Missiles { get; } = [];
+    public HashSet<PlayerConnection> Spectators { get; } = [];   // big screens showing this sea
     public int NextTeamNumber { get; set; } = 1;
 
     public IEnumerable<Player> PlayersAtSea =>

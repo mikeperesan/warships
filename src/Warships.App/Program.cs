@@ -124,6 +124,11 @@ app.MapGet("/api/seas/outlines", async (GeoStore geo) =>
 app.MapGet("/api/seas/{id}/map", async (string id, GeoStore geo) =>
     await geo.GetMapJsonAsync(id) is { } json ? Results.Text(json, "application/json") : Results.NotFound());
 
+// The big screen's QR code: this site's own address, for phones in the room to scan.
+// The address only goes into the QR code's squares, never into the SVG as text.
+app.MapGet("/api/join-qr.svg", (HttpContext context) =>
+    Results.Text(JoinQr.Svg($"{context.Request.Scheme}://{context.Request.Host}/"), "image/svg+xml"));
+
 // Objective 4 evidence: how long each kind of PostGIS query takes in the running game.
 app.MapGet("/api/stats", (GameServer game, GeoStore geo) => Results.Ok(new
 {

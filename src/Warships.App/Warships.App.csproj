@@ -14,6 +14,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
     <PackageReference Include="Npgsql.DependencyInjection" Version="10.0.4" />
+    <!-- Makes the QR code on the big screen (JoinQr.cs). MIT license. -->
+    <PackageReference Include="QRCoder" Version="1.6.0" />
   </ItemGroup>
 
 </Project>

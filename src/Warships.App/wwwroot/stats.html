@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Warships · Live stats</title>
+    <link rel="stylesheet" href="/css/site.css">
+    <link rel="stylesheet" href="/css/screen.css">
+</head>
+<body>
+    <!-- Objective 4 evidence, live (js/stats.js). The numbers come from /api/stats. -->
+    <main class="stats-page">
+        <p><a href="/">← Warships</a> · <a href="/screen.html">Big screen</a></p>
+        <h1>Live server stats</h1>
+        <p class="status">
+            Objective 4: real-world geography with PostGIS. Every number comes from the running game
+            and updates every second. Averages marked "last second" cover only the second just gone.
+        </p>
+        <p id="stats-status" class="error" aria-live="polite"></p>
+
+        <div id="stat-tiles" class="tiles stats-tiles"></div>
+
+        <section class="stats-card">
+            <h2>Game tick, last 2 minutes</h2>
+            <p class="status">How long each tick takes on average, second by second. Each tick moves every ship, checks every one against the coastline, saves every position and lands missiles. It must finish in 50 ms.</p>
+            <div class="chart-wrap">
+                <div id="tick-chart" class="chart"></div>
+                <div id="tick-tooltip" class="chart-tooltip" hidden></div>
+            </div>
+        </section>
+
+        <section class="stats-card">
+            <h2>PostGIS queries</h2>
+            <div class="table-wrap">
+                <table class="stats-table">
+                    <thead>
+                        <tr>
+                            <th scope="col">Query</th>
+                            <th scope="col" class="number">Runs</th>
+                            <th scope="col" class="number">Per second</th>
+                            <th scope="col" class="number">Last second</th>
+                            <th scope="col" class="number">Average</th>
+                            <th scope="col" class="number">Slowest</th>
+                            <th scope="col">Last 2 minutes</th>
+                        </tr>
+                    </thead>
+                    <tbody id="query-rows"></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <script type="module" src="/js/stats.js"></script>
+</body>
+</html>

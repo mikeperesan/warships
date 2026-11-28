@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Warships · Big screen</title>
+    <link rel="stylesheet" href="/css/site.css">
+    <link rel="stylesheet" href="/css/screen.css">
+</head>
+<body class="dashboard">
+    <!-- For a projector: the whole sea live, plus a QR code so the room can join (js/screen.js). -->
+    <div class="screen">
+        <section class="screen-map">
+            <canvas id="sea-map" aria-label="Map of the sea with every ship"></canvas>
+            <header class="screen-title">
+                <h1 id="screen-sea">Warships</h1>
+                <p id="screen-status" class="status"></p>
+            </header>
+            <nav id="screen-seas" class="screen-seas" aria-label="Show another sea"></nav>
+            <ol id="screen-feed" class="screen-feed" aria-live="polite"></ol>
+            <div id="screen-login" class="screen-login" hidden>
+                <h2>Log in to show the battle</h2>
+                <p>Use an account just for this screen. Each account plays one game at a time, so playing on it somewhere else would take the screen over.</p>
+                <p><a class="button primary" href="/login">Log in</a> <a class="button" href="/register">Create an account</a></p>
+                <p class="status">Then come back to this page.</p>
+            </div>
+        </section>
+
+        <aside class="screen-side">
+            <div class="join">
+                <img src="/api/join-qr.svg" alt="QR code that opens the game">
+                <div>
+                    <p class="join-step">Scan to play</p>
+                    <p id="join-url" class="join-url"></p>
+                    <p>Create an account, then tap <strong>Quick Play</strong>.</p>
+                </div>
+            </div>
+
+            <h2>Teams at sea</h2>
+            <ol id="screen-teams" class="screen-list"></ol>
+            <p id="screen-port" class="status"></p>
+
+            <h2>Top captains</h2>
+            <ol id="screen-captains" class="screen-list"></ol>
+        </aside>
+
+        <footer class="screen-stats">
+            <span class="label">PostGIS, live</span>
+            <div id="screen-stats" class="tiles"></div>
+            <a href="/stats.html" class="status">More stats</a>
+        </footer>
+    </div>
+
+    <script type="module" src="/js/screen.js"></script>
+</body>
+</html>

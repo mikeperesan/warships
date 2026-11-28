@@ -159,6 +159,35 @@ public class GeoStore(NpgsqlDataSource db)
         return json;
     }
 
+    // Every sea's outline, simplified to about 5 km, with its bounding box and area:
+    // for the spinning globe in the lobby. Built once, like the maps.
+    public async Task<string> GetSeaOutlinesJsonAsync()
+    {
+        if (_mapCache.TryGetValue("*outlines", out var cached))
+        {
+            return cached;
+        }
+
+        await using var command = db.CreateCommand("""
+            SELECT json_build_object(
+                'type', 'FeatureCollection',
+                'features', json_agg(json_build_object(
+                    'type', 'Feature',
+                    'properties', json_build_object(
+                        'id', id,
+                        'name', name,
+                        'bbox', json_build_array(ST_XMin(water), ST_YMin(water), ST_XMax(water), ST_YMax(water)),
+                        'areaKm2', round(ST_Area(water::geography) / 1e6)),
+                    'geometry', ST_AsGeoJSON(ST_SimplifyPreserveTopology(water, 0.05), 3)::json)
+                    ORDER BY name)
+            )::text
+            FROM seas
+            """);
+        var json = (string)(await command.ExecuteScalarAsync())!;
+        _mapCache["*outlines"] = json;
+        return json;
+    }
+
     // Runs on every game tick, for every moving ship: is the spot it's about to sail into
     // still on its sea's water? Returns the ships that would hit land or leave the sea.
     // One query for all ships. Each spot is tested only against the small, indexed

@@ -683,6 +683,7 @@ public class GameServer(GeoStore geo, ILogger<GameServer> logger)
             myTeam = connection.Player?.Team.Id,
             myShip = connection.Player?.ShipClass.Id,
             atSea = sea.Teams.Where(team => team.State != TeamState.Forming).Sum(team => team.Crew.Count),
+            countdownMs = Balance.LaunchCountdown.TotalMilliseconds,
             classes = Balance.Classes.Select(c => new { id = c.Id, name = c.Name, health = c.Health, speed = c.SpeedFactor }),
             teams = sea.Teams.Where(team => team.State == TeamState.Forming).Select(team => new
             {

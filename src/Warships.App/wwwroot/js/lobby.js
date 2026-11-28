@@ -1,12 +1,24 @@
+import { teamColor } from "./geo.js";
+
 // The lobby: the list of seas, then one sea's teams in port, where you pick a team and a
 // ship. Built with createElement and textContent, so usernames are never treated as HTML.
+// The globe (if the browser can draw it) turns to whichever sea you point at or pick.
 export class Lobby {
-    constructor(element, actions) {
+    constructor(element, actions, globe) {
         this.element = element;
         this.actions = actions;   // { watch(seaId | null), join(seaId, teamId | null, shipClass), leave() }
-        this.countdowns = [];     // { span, teamId, endsAt }
+        this.globe = globe;
+        this.countdowns = [];     // { teamId, endsAt, total, text, bar }
         this.shown = null;        // what's on screen, so unchanged updates don't rebuild it
-        setInterval(() => this.updateCountdowns(), 250);
+        this.seaAreas = new Map();
+        setInterval(() => this.updateCountdowns(), 200);
+    }
+
+    // Sea sizes for the cards, from the globe's outline data.
+    setSeaAreas(outlines) {
+        for (const feature of outlines.features) {
+            this.seaAreas.set(feature.properties.id, feature.properties.areaKm2);
+        }
     }
 
     // The server sends the lobby every second. Rebuilding the buttons each time could
@@ -21,27 +33,52 @@ export class Lobby {
     }
 
     showSeas(seas) {
+        if (this.globe) {
+            this.globe.onPick = seaId => this.actions.watch(seaId);
+        }
         if (this.unchanged({ seas })) {
             return;
         }
         this.countdowns = [];
+        if (this.mode !== "seas") {
+            this.mode = "seas";
+            this.globe?.focus(null);   // back from a sea: let the globe drift again
+        }
+
         const list = element("div", "", "sea-list");
         for (const sea of seas) {
-            const button = element("button", `${sea.name} · ${sea.atSea} at sea, ${sea.inPort} in port`);
-            button.type = "button";
-            button.addEventListener("click", () => this.actions.watch(sea.id));
-            list.append(button);
+            const card = element("button", "", "sea-card");
+            card.type = "button";
+            const area = this.seaAreas.get(sea.id);
+            card.append(
+                element("span", sea.name, "sea-name"),
+                element("span", area ? `${(area / 1e6).toFixed(1)} million km²` : "", "sea-area"),
+                pills([[`${sea.atSea} at sea`, sea.atSea > 0], [`${sea.inPort} in port`, sea.inPort > 0]]));
+            card.addEventListener("click", () => this.actions.watch(sea.id));
+            // Pointing at a sea turns the globe to it.
+            for (const enter of ["mouseenter", "focus"]) {
+                card.addEventListener(enter, () => this.globe?.focus(sea.id));
+            }
+            for (const leave of ["mouseleave", "blur"]) {
+                card.addEventListener(leave, () => this.globe?.focus(null));
+            }
+            list.append(card);
         }
         this.element.replaceChildren(
             element("h2", "Choose a sea"),
-            element("p", "Each team has a battleship, a destroyer and a patrol boat, with one captain each.", "status"),
+            element("p", "Every team has a battleship, a destroyer and a patrol boat, each with its own captain.", "status"),
             list);
     }
 
     showSea(message) {
-        const { sea, teams, classes, myTeam, myShip, atSea } = message;
+        const { sea, teams, classes, myTeam, myShip, atSea, countdownMs } = message;
         const inTeam = myTeam !== null;
         const now = performance.now();
+        this.mode = "sea";
+        this.globe?.focus(sea.id);
+        if (this.globe) {
+            this.globe.onPick = null;   // stay on this sea until you go back
+        }
 
         // Countdowns tick on their own, so they don't count as a change.
         const visible = { sea, myTeam, myShip, atSea, teams: teams.map(({ id, name, crew }) => ({ id, name, crew })) };
@@ -61,45 +98,50 @@ export class Lobby {
         back.disabled = inTeam;
         back.addEventListener("click", () => this.actions.watch(null));
 
-        const parts = [back, element("h2", sea.name), element("p", `${atSea} ${atSea === 1 ? "captain" : "captains"} at sea right now.`, "status")];
+        const parts = [
+            back,
+            element("h2", sea.name),
+            pills([[`${atSea} ${atSea === 1 ? "captain" : "captains"} at sea`, atSea > 0]]),
+        ];
 
         if (inTeam) {
             const mine = teams.find(team => team.id === myTeam);
             const shipName = classes.find(c => c.id === myShip)?.name ?? myShip;
-            const note = element("div", "", "my-team");
-            const countdown = element("span", "");
-            note.append(
-                element("p", `You're the ${shipName} captain on ${mine?.name ?? "your team"}.`),
-                element("p", "", "status"));
-            note.lastChild.append("Setting sail in ", countdown, ", or as soon as all three ships have captains.");
+            const panel = element("div", "", "my-team");
+            panel.append(
+                element("strong", `You're the ${shipName} captain on ${mine?.name ?? "your team"}.`),
+                element("span", "Setting sail when all three ships have captains, or when the countdown ends.", "status"));
             if (mine) {
-                this.countdowns.push({ span: countdown, teamId: mine.id, endsAt: now + mine.launchInMs });
-            } else {
-                countdown.textContent = "a moment";
+                panel.append(this.countdown(mine, countdownMs, now));
             }
             const leave = element("button", "Leave team");
             leave.type = "button";
             leave.addEventListener("click", () => this.actions.leave());
-            note.append(leave);
-            parts.push(note);
+            panel.append(leave);
+            parts.push(panel);
         }
 
         parts.push(element("h3", "Teams in port"));
         if (teams.length === 0) {
-            parts.push(element("p", "No teams in port. Start one below.", "status"));
+            parts.push(element("p", "No teams in port yet. Start one below and others can join you.", "status"));
         }
+        const grid = element("div", "", "team-grid");
         for (const team of teams) {
-            parts.push(this.teamCard(sea, team, classes, inTeam, myTeam, now));
+            grid.append(this.teamCard(sea, team, classes, inTeam, myTeam, countdownMs, now));
         }
+        parts.push(grid);
 
         if (!inTeam) {
             parts.push(element("h3", "Start a new team"));
-            const choices = element("div", "", "class-choices");
+            const choices = element("div", "", "class-grid");
             for (const shipClass of classes) {
-                const button = element("button", `${shipClass.name}: ${describe(shipClass)}`);
-                button.type = "button";
-                button.addEventListener("click", () => this.actions.join(sea.id, null, shipClass.id));
-                choices.append(button);
+                const card = element("div", "", "class-card");
+                const start = element("button", "Choose");
+                start.setAttribute("aria-label", `Start a new team as the ${shipClass.name} captain`);
+                start.type = "button";
+                start.addEventListener("click", () => this.actions.join(sea.id, null, shipClass.id));
+                card.append(shipIcon(shipClass.id), element("strong", shipClass.name), shipStats(shipClass), start);
+                choices.append(card);
             }
             parts.push(choices);
         }
@@ -107,47 +149,104 @@ export class Lobby {
         this.element.replaceChildren(...parts);
     }
 
-    teamCard(sea, team, classes, inTeam, myTeam, now) {
+    teamCard(sea, team, classes, inTeam, myTeam, countdownMs, now) {
         const card = element("div", "", "team-card");
+        card.style.setProperty("--team-color", teamColor(team.color));
         if (team.id === myTeam) {
             card.classList.add("mine");
         }
-        const countdown = element("span", "");
-        this.countdowns.push({ span: countdown, teamId: team.id, endsAt: now + team.launchInMs });
         const heading = element("div", "", "team-heading");
-        heading.append(element("strong", team.name), " · sets sail in ", countdown);
-        card.append(heading);
+        heading.append(element("span", "", "team-dot"), element("strong", team.name));
+        card.append(heading, this.countdown(team, countdownMs, now));
 
         for (const shipClass of classes) {
-            const row = element("div", "", "team-slot");
-            row.append(element("span", `${shipClass.name} (${describe(shipClass)})`));
+            const slot = element("div", "", "team-slot");
+            const about = element("div", "", "slot-about");
+            about.append(element("span", shipClass.name, "slot-class"), shipStats(shipClass));
+            slot.append(shipIcon(shipClass.id), about);
             const captain = team.crew[shipClass.id];
             if (captain) {
-                row.append(element("span", captain, "captain"));
+                slot.append(element("span", captain, "captain"));
             } else {
                 const join = element("button", "Join");
                 join.type = "button";
                 join.disabled = inTeam;
                 join.addEventListener("click", () => this.actions.join(sea.id, team.id, shipClass.id));
-                row.append(join);
+                slot.append(join);
             }
-            card.append(row);
+            card.append(slot);
         }
         return card;
     }
 
+    // "Sets sail in 42 s" with a bar that empties as the countdown runs.
+    countdown(team, countdownMs, now) {
+        const wrapper = element("div", "", "countdown");
+        const text = element("span", "");
+        const track = element("div", "", "countdown-track");
+        const bar = element("div", "", "countdown-bar");
+        track.append(bar);
+        wrapper.append(text, track);
+        this.countdowns.push({ teamId: team.id, endsAt: now + team.launchInMs, total: countdownMs, text, bar });
+        this.updateCountdowns();
+        return wrapper;
+    }
+
     updateCountdowns() {
         const now = performance.now();
-        for (const { span, endsAt } of this.countdowns) {
-            const seconds = Math.max(0, Math.ceil((endsAt - now) / 1000));
-            span.textContent = seconds > 0 ? `${seconds} s` : "a moment";
+        for (const { endsAt, total, text, bar } of this.countdowns) {
+            const left = Math.max(0, endsAt - now);
+            const seconds = Math.ceil(left / 1000);
+            text.textContent = seconds > 0 ? `Sets sail in ${seconds} s` : "Setting sail…";
+            bar.style.width = `${(left / total) * 100}%`;
         }
     }
 }
 
-function describe(shipClass) {
-    const speed = shipClass.speed < 1 ? "slow" : shipClass.speed > 1 ? "fast" : "medium speed";
-    return `${speed}, sinks after ${shipClass.health} ${shipClass.health === 1 ? "hit" : "hits"}`;
+// Little rounded labels, lit up when the count isn't zero.
+function pills(items) {
+    const row = element("span", "", "pills");
+    for (const [text, active] of items) {
+        row.append(element("span", text, active ? "pill active" : "pill"));
+    }
+    return row;
+}
+
+// Speed and armor (hits it can take) as small bars.
+function shipStats(shipClass) {
+    const stats = element("span", "", "ship-stats");
+    stats.append(statBar("Speed", shipClass.speed / 1.4), statBar("Armor", shipClass.health / 3));
+    stats.title = `${shipClass.speed < 1 ? "Slow" : shipClass.speed > 1 ? "Fast" : "Medium speed"}, sinks after ${shipClass.health} ${shipClass.health === 1 ? "hit" : "hits"}`;
+    return stats;
+}
+
+function statBar(label, fraction) {
+    const stat = element("span", "", "stat");
+    const track = element("span", "", "stat-track");
+    const fill = element("span", "", "stat-fill");
+    fill.style.width = `${Math.round(fraction * 100)}%`;
+    track.append(fill);
+    stat.append(element("span", label, "stat-label"), track);
+    return stat;
+}
+
+// Side views of the three ships, bow to the right.
+const SHIP_SHAPES = {
+    battleship: "M3 24h114l-9 10H13z M40 13h30v11H40z M50 4h9v9h-9z M74 15h6v9h-6z M14 18h18v6H14z M84 18h18v6H84z M100 20h14v2H100z M2 20h12v2H2z",
+    destroyer: "M6 24h108l-11 10H16z M48 14h22v10H48z M56 6h6v8h-6z M34 16h6v8h-6z M84 19h14v5H84z M98 21h12v2H98z",
+    patrol: "M20 25h84l-9 9H29z M46 16h26v9H46z M54 9h8v7h-8z M80 21h11v4H80z M91 22h9v2h-9z",
+};
+
+function shipIcon(classId) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 120 36");
+    svg.setAttribute("class", "ship-icon");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", SHIP_SHAPES[classId] ?? SHIP_SHAPES.destroyer);
+    svg.append(path);
+    return svg;
 }
 
 function element(tag, text, className) {

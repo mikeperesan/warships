@@ -23,13 +23,19 @@ export class Projection {
     }
 }
 
-// Calls back with every ring of every polygon in a GeoJSON geometry, as [[lon, lat], ...].
-// `polygonStart` is called before each polygon's outer ring.
+// Calls back with every polygon in some GeoJSON (a geometry, a feature, or a whole
+// collection of features). Each polygon is a list of rings: [[lon, lat], ...].
 export function forEachPolygon(geometry, polygon) {
     if (!geometry) {
         return;
     }
     switch (geometry.type) {
+        case "FeatureCollection":
+            geometry.features.forEach(feature => forEachPolygon(feature.geometry, polygon));
+            break;
+        case "Feature":
+            forEachPolygon(geometry.geometry, polygon);
+            break;
         case "Polygon":
             polygon(geometry.coordinates);
             break;

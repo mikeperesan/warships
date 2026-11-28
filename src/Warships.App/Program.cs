@@ -116,6 +116,10 @@ app.Map("/ws", async (HttpContext context, GameServer game) =>
     await game.RunConnectionAsync(socket, userId, username, context.RequestAborted);
 }).RequireAuthorization();
 
+// Every sea's outline, for the globe in the lobby.
+app.MapGet("/api/seas/outlines", async (GeoStore geo) =>
+    Results.Text(await geo.GetSeaOutlinesJsonAsync(), "application/json"));
+
 // A sea's water, coastlines and bounding box, for drawing the map.
 app.MapGet("/api/seas/{id}/map", async (string id, GeoStore geo) =>
     await geo.GetMapJsonAsync(id) is { } json ? Results.Text(json, "application/json") : Results.NotFound());

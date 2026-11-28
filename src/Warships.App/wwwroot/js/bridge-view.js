@@ -1,14 +1,16 @@
 import * as THREE from "three";
 import { forEachPolygon } from "./geo.js";
+import { COLORS, SUN_DIRECTION, makeSky, makeWater, updateWater } from "./ocean.js";
+import { buildShip } from "./ship-model.js";
+import { SmokePlume, Wake, bowWave, glowSprite, smokeSprite } from "./effects.js";
 
-// The 3D view out of the bridge windows, drawn with three.js.
+// The 3D view of the battle, following your ship from just above and behind, drawn with three.js.
 // World units are kilometers: three.js x = east, y = up, z = south (so north is -z).
 // Ships are drawn much bigger than real ships so you can still see them tens of
 // kilometers away. Everything scales with the size of the sea.
 
-const CLASS_SCALE = [1.3, 1.0, 0.7];   // battleship, destroyer, patrol boat
-const HULL_COLOR = "#59646c";
-const SUPERSTRUCTURE_COLOR = "#a3adb5";
+const CLASS_SCALE = [1.3, 1.0, 0.7];         // battleship, destroyer, patrol boat
+const CLASS_SPEED = [0.7, 1.0, 1.4];
 
 export class BridgeView {
     constructor(canvas, map, projection, rules) {
@@ -21,37 +23,48 @@ export class BridgeView {
 
         this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true });
         this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        // Film-like tone mapping: brighter highlights without washing out the colors.
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.05;
 
         this.scene = new THREE.Scene();
-        const sky = new THREE.Color("#a7cde3");
-        this.scene.background = sky;
+        this.scene.background = COLORS.horizon;
         // Haze: ships fade in as they come within about twice gun range.
-        this.scene.fog = new THREE.Fog(sky, rangeKm * 0.6, rangeKm * 2.5);
+        const fogNear = rangeKm * 0.6;
+        const fogFar = rangeKm * 2.5;
+        this.scene.fog = new THREE.Fog(COLORS.horizon, fogNear, fogFar);
 
-        this.camera = new THREE.PerspectiveCamera(65, 1, 0.01, seaKm * 4);
+        this.camera = new THREE.PerspectiveCamera(60, 1, 0.01, seaKm * 4);
 
-        this.scene.add(new THREE.HemisphereLight("#e4f3ff", "#1d3b4f", 1.3));
-        const sun = new THREE.DirectionalLight("#ffffff", 1.5);
-        sun.position.set(0.6, 1, 0.4);
+        this.scene.add(new THREE.HemisphereLight("#dcecf7", "#1e3747", 1.1));
+        const sun = new THREE.DirectionalLight(COLORS.sun, 2.4);
+        sun.position.copy(SUN_DIRECTION).multiplyScalar(100);
         this.scene.add(sun);
 
-        const water = new THREE.Mesh(
-            new THREE.PlaneGeometry(seaKm * 8, seaKm * 8),
-            new THREE.MeshPhongMaterial({ color: "#1f5f86", specular: "#4a7d9c", shininess: 40 }));
-        water.rotation.x = -Math.PI / 2;
-        this.scene.add(water);
+        this.sky = makeSky(seaKm * 3);
+        this.water = makeWater(seaKm * 8, this.shipLength, fogNear, fogFar);
+        this.scene.add(this.sky, this.water);
 
-        // Low enough to see over from the bridge, tall enough to show on the horizon.
+        // Low hills: tall enough to show on the horizon, low enough not to hide ships.
         this.addLand(map.land, seaKm * 0.0005);
         this.addSeaEdge(map.water);
 
-        this.ships = new Map();      // ship id -> { group, shield, label, labelKey }
-        this.missiles = new Map();   // missile id -> { shell, trail, target }
-        this.splashes = new Map();   // splash key -> { column, ring }
+        this.ships = new Map();      // ship id -> everything drawn for that ship
+        this.missiles = new Map();   // missile id -> { head, trail, target }
+        this.splashes = new Map();   // splash key -> { column, ring, fireball, smoke }
 
-        this.aimRing = flatRing(this.splashKm, "#ffe066", 0.95);
-        this.aimRing.visible = false;
-        this.scene.add(this.aimRing);
+        // While fire is held: a circle where the missile will land, and a beam above it,
+        // since a circle lying flat on the water is hard to see far away.
+        this.aimMarker = new THREE.Group();
+        this.aimMarker.add(flatRing(this.splashKm, "#ffe066", 0.95));
+        const beamHeight = this.shipLength * 3;
+        const beam = new THREE.Mesh(
+            new THREE.CylinderGeometry(this.shipLength * 0.08, this.shipLength * 0.08, beamHeight, 8, 1, true),
+            new THREE.MeshBasicMaterial({ color: "#ffe066", transparent: true, opacity: 0.6, depthWrite: false, toneMapped: false }));
+        beam.position.y = beamHeight / 2;
+        this.aimMarker.add(beam);
+        this.aimMarker.visible = false;
+        this.scene.add(this.aimMarker);
 
         this.raycaster = new THREE.Raycaster();
         this.waterPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -59,7 +72,7 @@ export class BridgeView {
 
     // Land masses, raised a little so coastlines show up on the horizon.
     addLand(geometry, height) {
-        const material = new THREE.MeshLambertMaterial({ color: "#7f8f5c" });
+        const material = new THREE.MeshStandardMaterial({ color: "#76835a", roughness: 1, metalness: 0, flatShading: true });
         forEachPolygon(geometry, polygon => {
             const shape = new THREE.Shape(this.ringToVectors(polygon[0]));
             for (const hole of polygon.slice(1)) {
@@ -73,7 +86,7 @@ export class BridgeView {
 
     // A faint line on the water where the sea ends. Ships can't sail past it.
     addSeaEdge(geometry) {
-        const material = new THREE.LineBasicMaterial({ color: "#ffffff", transparent: true, opacity: 0.35 });
+        const material = new THREE.LineBasicMaterial({ color: "#ffffff", transparent: true, opacity: 0.35, toneMapped: false });
         forEachPolygon(geometry, polygon => {
             for (const ring of polygon) {
                 const points = ring.map(([lon, lat]) => {
@@ -112,133 +125,174 @@ export class BridgeView {
 
     render(scene) {
         this.fitCanvas();
-        this.updateShips(scene.ships);
+        this.updateShips(scene.ships, scene.now);
         this.updateMissiles(scene.missiles);
         this.updateSplashes(scene.splashes, scene.now);
 
-        this.aimRing.visible = scene.aim !== null;
+        this.aimMarker.visible = scene.aim !== null;
         if (scene.aim) {
-            this.aimRing.position.set(scene.aim.x, 0.03, -scene.aim.y);
+            this.aimMarker.position.set(scene.aim.x, 0.03, -scene.aim.y);
         }
 
         this.placeCamera(scene.viewShip, scene.lookYaw);
+        this.sky.position.copy(this.camera.position);
+        updateWater(this.water, this.camera, scene.now);
         this.renderer.render(this.scene, this.camera);
     }
 
-    // Stand on the bridge of the ship being viewed, looking over the bow (plus any
-    // look-around angle).
+    // Follow the ship being viewed from just above and behind it, looking past its bow.
+    // Looking around swings the camera around the ship, so the middle of the screen
+    // always lines up with where the guns point.
     placeCamera(viewShip, lookYaw) {
         if (!viewShip) {
             return;
         }
         const length = this.shipLength * CLASS_SCALE[viewShip.classIndex];
-        const heading = (viewShip.heading * Math.PI) / 180;
         const look = ((viewShip.heading + lookYaw) * Math.PI) / 180;
-        // The bridge sits a little behind the middle of the ship. "Ahead" in three.js
-        // coordinates is (sin(heading), 0, -cos(heading)), so behind is the opposite.
-        const aft = length * 0.06;
-        this.camera.position.set(
-            viewShip.pos.x - Math.sin(heading) * aft,
-            length * 0.24,
-            -viewShip.pos.y + Math.cos(heading) * aft);
-        this.camera.lookAt(
-            this.camera.position.x + Math.sin(look) * 100,
-            this.camera.position.y - 3,
-            this.camera.position.z - Math.cos(look) * 100);
+        // "Ahead" in three.js coordinates is (sin, 0, -cos) of the compass angle.
+        const aheadX = Math.sin(look);
+        const aheadZ = -Math.cos(look);
+        const shipX = viewShip.pos.x;
+        const shipZ = -viewShip.pos.y;
+
+        // Close enough that your ship fills the lower part of the screen, aimed far enough
+        // ahead that the crosshair and the sea in front stay clear.
+        const behind = length * 1.3;
+        const height = length * 0.5;
+        this.camera.position.set(shipX - aheadX * behind, height, shipZ - aheadZ * behind);
+        this.camera.lookAt(shipX + aheadX * length * 6, 0, shipZ + aheadZ * length * 6);
     }
 
-    updateShips(ships) {
+    updateShips(ships, now) {
+        const seconds = now / 1000;
         const seen = new Set();
         for (const ship of ships) {
             seen.add(ship.id);
-            let entry = this.ships.get(ship.id);
-            if (!entry) {
-                entry = this.addShip(ship);
-            }
+            const entry = this.ships.get(ship.id) ?? this.addShip(ship);
+            const length = this.shipLength * CLASS_SCALE[ship.classIndex];
+            const heading = (ship.heading * Math.PI) / 180;
+
             entry.group.position.set(ship.pos.x, 0, -ship.pos.y);
-            entry.group.rotation.y = (-ship.heading * Math.PI) / 180;
+            entry.group.rotation.y = -heading;
             entry.shield.visible = ship.protected;
 
-            // Your own ship has no label: you're standing on it.
-            const labelKey = ship.own ? "" : `${ship.name}|${ship.health}|${ship.color}`;
-            if (labelKey !== entry.labelKey) {
-                if (entry.label) {
-                    entry.group.remove(entry.label);
-                    disposeSprite(entry.label);
-                    entry.label = null;
-                }
-                if (labelKey) {
-                    const pips = "■".repeat(ship.health) + "□".repeat(Math.max(0, ship.maxHealth - ship.health));
-                    entry.label = makeLabel(`${ship.name} ${pips}`, ship.color);
-                    entry.label.position.y = this.shipLength * CLASS_SCALE[ship.classIndex] * 0.45;
-                    entry.group.add(entry.label);
-                }
-                entry.labelKey = labelKey;
-            }
+            // A gentle roll and pitch on the swell, different for every ship.
+            const seed = ship.id * 1.7;
+            entry.model.rotation.x = Math.sin(seconds * 0.9 + seed) * 0.012;
+            entry.model.rotation.z = Math.sin(seconds * 0.7 + seed * 1.3) * 0.025;
+            entry.model.position.y = Math.sin(seconds * 1.1 + seed) * length * 0.004;
+            entry.radar.rotation.y = seconds * 3 + seed;
+
+            // Foam: a wake behind and a wave at the bow, both stronger the faster the ship goes.
+            const speed = (ship.throttle / 2) * CLASS_SPEED[ship.classIndex];
+            const moving = speed > 0 && !ship.aground;
+            entry.bowWave.material.opacity = moving ? 0.35 + 0.3 * speed : 0;
+            entry.wake.update(
+                { x: ship.pos.x - Math.sin(heading) * length * 0.48, z: -ship.pos.y + Math.cos(heading) * length * 0.48 },
+                moving,
+                now);
+
+            // Smoke pours out as the ship takes damage: none when untouched, the most when
+            // one more hit would sink it.
+            const damage = ship.maxHealth > 1 ? (ship.maxHealth - ship.health) / (ship.maxHealth - 1) : 0;
+            entry.smoke.update(now, damage);
+
+            this.updateLabel(entry, ship, length);
         }
         for (const [id, entry] of this.ships) {
             if (!seen.has(id)) {
-                this.scene.remove(entry.group);
+                this.scene.remove(entry.group, entry.wake.mesh);
+                entry.wake.dispose();
                 disposeTree(entry.group);
                 this.ships.delete(id);
             }
         }
     }
 
+    // Your own ship has no label. Others show their captain and how many hits they can take.
+    updateLabel(entry, ship, length) {
+        const labelKey = ship.own ? "" : `${ship.name}|${ship.health}|${ship.color}`;
+        if (labelKey === entry.labelKey) {
+            return;
+        }
+        if (entry.label) {
+            entry.group.remove(entry.label);
+            disposeSprite(entry.label);
+            entry.label = null;
+        }
+        if (labelKey) {
+            const pips = "■".repeat(ship.health) + "□".repeat(Math.max(0, ship.maxHealth - ship.health));
+            entry.label = makeLabel(`${ship.name} ${pips}`, ship.color);
+            entry.label.position.y = length * 0.45;
+            entry.group.add(entry.label);
+        }
+        entry.labelKey = labelKey;
+    }
+
     addShip(ship) {
         const length = this.shipLength * CLASS_SCALE[ship.classIndex];
-        const group = buildShip(ship.classIndex, length, ship.color);
+        const { model, radar, smokeHeight, smokeZ } = buildShip(ship.classIndex, length, ship.color);
+        const group = new THREE.Group();
+        group.add(model);
+
         const shield = flatRing(length * 0.75, "#7cc4ef", 0.8);
         shield.position.y = 0.04;
-        group.add(shield);
-        this.scene.add(group);
-        const entry = { group, shield, label: null, labelKey: null };
+        const wave = bowWave(length);
+        const smoke = new SmokePlume(length, smokeHeight, smokeZ);
+        group.add(shield, wave, smoke.group);
+
+        const wake = new Wake(length);
+        this.scene.add(group, wake.mesh);
+        const entry = { group, model, radar, shield, bowWave: wave, smoke, wake, label: null, labelKey: null };
         this.ships.set(ship.id, entry);
         return entry;
     }
 
-    // Missiles fly in an arc and show a red circle where they'll land, so everyone
-    // can see them coming.
+    // Missiles: a glowing head on an arc with a fading trail, and a red circle where
+    // they'll land, so everyone can see them coming.
     updateMissiles(missiles) {
         const seen = new Set();
         for (const missile of missiles) {
             seen.add(missile.id);
             let entry = this.missiles.get(missile.id);
             if (!entry) {
-                const shell = new THREE.Mesh(
-                    new THREE.SphereGeometry(this.shipLength * 0.06, 12, 8),
-                    new THREE.MeshBasicMaterial({ color: "#ffcf70" }));
-                const trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: "#fff2c8" }));
+                const head = glowSprite("#ffc466", this.shipLength * 0.35);
+                const trailGeometry = new THREE.BufferGeometry();
+                trailGeometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(17 * 3), 3));
+                const colors = new Float32Array(17 * 4);
+                for (let i = 0; i <= 16; i++) {
+                    colors.set([1, 0.92, 0.75, (i / 16) ** 1.5], i * 4);   // fades toward the tail
+                }
+                trailGeometry.setAttribute("color", new THREE.BufferAttribute(colors, 4));
+                const trail = new THREE.Line(trailGeometry, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, toneMapped: false }));
+                trail.frustumCulled = false;
+
                 const target = flatRing(this.splashKm, "#ff5a4e", 0.85);
                 const disc = new THREE.Mesh(
                     new THREE.CircleGeometry(this.splashKm, 48),
-                    new THREE.MeshBasicMaterial({ color: "#ff5a4e", transparent: true, opacity: 0.18, depthWrite: false }));
-                disc.rotation.x = -Math.PI / 2;
+                    new THREE.MeshBasicMaterial({ color: "#ff5a4e", transparent: true, opacity: 0.18, depthWrite: false, toneMapped: false }));
                 target.add(disc);
                 target.position.set(missile.to.x, 0.03, -missile.to.y);
-                this.scene.add(shell, trail, target);
-                entry = { shell, trail, target };
+                this.scene.add(head, trail, target);
+                entry = { head, trail, target };
                 this.missiles.set(missile.id, entry);
             }
-            const arc = t => {
-                const height = missile.distance * 0.12 * 4 * t * (1 - t);
-                return new THREE.Vector3(
-                    missile.from.x + (missile.to.x - missile.from.x) * t,
-                    height + 0.2,
-                    -(missile.from.y + (missile.to.y - missile.from.y) * t));
-            };
-            entry.shell.position.copy(arc(missile.progress));
-            const points = [];
+            const arc = t => new THREE.Vector3(
+                missile.from.x + (missile.to.x - missile.from.x) * t,
+                missile.distance * 0.12 * 4 * t * (1 - t) + 0.2,
+                -(missile.from.y + (missile.to.y - missile.from.y) * t));
+            entry.head.position.copy(arc(missile.progress));
+            const positions = entry.trail.geometry.attributes.position;
             for (let i = 0; i <= 16; i++) {
-                points.push(arc((missile.progress * i) / 16));
+                const point = arc(Math.max(0, missile.progress - 0.35 + (0.35 * i) / 16));
+                positions.setXYZ(i, point.x, point.y, point.z);
             }
-            entry.trail.geometry.dispose();
-            entry.trail.geometry = new THREE.BufferGeometry().setFromPoints(points);
+            positions.needsUpdate = true;
         }
         for (const [id, entry] of this.missiles) {
             if (!seen.has(id)) {
-                this.scene.remove(entry.shell, entry.trail, entry.target);
-                disposeTree(entry.shell);
+                this.scene.remove(entry.head, entry.trail, entry.target);
+                disposeTree(entry.head);
                 disposeTree(entry.trail);
                 disposeTree(entry.target);
                 this.missiles.delete(id);
@@ -246,7 +300,7 @@ export class BridgeView {
         }
     }
 
-    // A column of water and a ring spreading out, for about a second.
+    // A column of water and a ring spreading out. A hit adds a fireball and black smoke.
     updateSplashes(splashes, now) {
         const seen = new Set();
         for (const splash of splashes) {
@@ -254,28 +308,45 @@ export class BridgeView {
             let entry = this.splashes.get(splash.key);
             if (!entry) {
                 const column = new THREE.Mesh(
-                    new THREE.CylinderGeometry(this.splashKm * 0.15, this.splashKm * 0.3, 1, 16, 1, true),
-                    new THREE.MeshBasicMaterial({ color: splash.hit ? "#ffb24a" : "#f4fbff", transparent: true }));
+                    new THREE.CylinderGeometry(this.splashKm * 0.12, this.splashKm * 0.3, 1, 16, 1, true),
+                    new THREE.MeshBasicMaterial({ color: "#f4fbff", transparent: true, depthWrite: false, toneMapped: false }));
                 const ring = flatRing(this.splashKm, "#ffffff", 0.9);
                 column.position.set(splash.at.x, 0, -splash.at.y);
                 ring.position.set(splash.at.x, 0.05, -splash.at.y);
                 this.scene.add(column, ring);
-                entry = { column, ring };
+                entry = { column, ring, fireball: null, smoke: null };
+                if (splash.hit) {
+                    entry.fireball = glowSprite("#ff8a3c", this.shipLength);
+                    entry.smoke = smokeSprite(this.shipLength);
+                    entry.fireball.position.set(splash.at.x, this.shipLength * 0.2, -splash.at.y);
+                    entry.smoke.position.copy(entry.fireball.position);
+                    this.scene.add(entry.fireball, entry.smoke);
+                }
                 this.splashes.set(splash.key, entry);
             }
             const age = Math.min(1, (now - splash.time) / 1000);
             const height = this.shipLength * 1.2 * Math.sin(age * Math.PI);
             entry.column.scale.y = Math.max(0.001, height);
             entry.column.position.y = height / 2;
-            entry.column.material.opacity = 1 - age;
+            entry.column.material.opacity = 0.9 * (1 - age);
             entry.ring.scale.setScalar(0.3 + 0.9 * age);
             entry.ring.material.opacity = 0.9 * (1 - age);
+            if (entry.fireball) {
+                entry.fireball.scale.setScalar(this.shipLength * (0.4 + 1.4 * age));
+                entry.fireball.material.opacity = Math.max(0, 1 - age * 1.6);
+                entry.smoke.scale.setScalar(this.shipLength * (0.5 + 1.5 * age));
+                entry.smoke.position.y = this.shipLength * (0.2 + 0.8 * age);
+                entry.smoke.material.opacity = 0.8 * (1 - age);
+            }
         }
         for (const [key, entry] of this.splashes) {
             if (!seen.has(key)) {
-                this.scene.remove(entry.column, entry.ring);
-                disposeTree(entry.column);
-                disposeTree(entry.ring);
+                for (const object of [entry.column, entry.ring, entry.fireball, entry.smoke]) {
+                    if (object) {
+                        this.scene.remove(object);
+                        disposeTree(object);
+                    }
+                }
                 this.splashes.delete(key);
             }
         }
@@ -294,67 +365,18 @@ export class BridgeView {
     }
 
     dispose() {
+        for (const entry of this.ships.values()) {
+            entry.wake.dispose();
+        }
         disposeTree(this.scene);
         this.renderer.dispose();
     }
 }
 
-// A simple warship from boxes and cylinders, bow pointing north (-z).
-function buildShip(classIndex, length, deckColor) {
-    const group = new THREE.Group();
-    const width = length * 0.16;
-    const hullMaterial = new THREE.MeshLambertMaterial({ color: HULL_COLOR });
-    const topMaterial = new THREE.MeshLambertMaterial({ color: SUPERSTRUCTURE_COLOR });
-    const deckMaterial = new THREE.MeshLambertMaterial({ color: deckColor });
-
-    const outline = new THREE.Shape();
-    outline.moveTo(0, length * 0.5);
-    outline.lineTo(width / 2, length * 0.18);
-    outline.lineTo(width / 2, -length * 0.5);
-    outline.lineTo(-width / 2, -length * 0.5);
-    outline.lineTo(-width / 2, length * 0.18);
-    outline.closePath();
-    const hullHeight = length * 0.07;
-    const hull = new THREE.Mesh(new THREE.ExtrudeGeometry(outline, { depth: hullHeight, bevelEnabled: false }), hullMaterial);
-    hull.geometry.rotateX(-Math.PI / 2);
-    group.add(hull);
-
-    // A stripe of team color along the deck.
-    group.add(box(width * 0.5, length * 0.006, length * 0.7, 0, hullHeight, length * 0.02, deckMaterial));
-
-    const towers = [
-        { w: 0.6, h: 0.13, d: 0.18, z: 0.06 },   // battleship
-        { w: 0.55, h: 0.1, d: 0.15, z: 0.02 },   // destroyer
-        { w: 0.6, h: 0.07, d: 0.24, z: 0.06 },   // patrol boat
-    ][classIndex];
-    group.add(box(width * towers.w, length * towers.h, length * towers.d, 0, hullHeight, length * towers.z, topMaterial));
-
-    const turrets = [[-0.26, 0.32], [-0.28], [-0.27]][classIndex];
-    for (const z of turrets) {
-        const turret = new THREE.Mesh(new THREE.CylinderGeometry(width * 0.24, width * 0.28, length * 0.03, 16), topMaterial);
-        turret.position.set(0, hullHeight + length * 0.015, length * z);
-        group.add(turret);
-        const facing = z < 0 ? -1 : 1;
-        group.add(box(width * 0.06, width * 0.06, length * 0.12, 0, hullHeight + length * 0.02, length * (z + facing * 0.07), topMaterial));
-    }
-    if (classIndex === 1) {
-        const funnel = new THREE.Mesh(new THREE.CylinderGeometry(width * 0.13, width * 0.15, length * 0.09, 12), topMaterial);
-        funnel.position.set(0, hullHeight + length * 0.045, length * 0.17);
-        group.add(funnel);
-    }
-    return group;
-}
-
-function box(w, h, d, x, y, z, material) {
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
-    mesh.position.set(x, y + h / 2, z);
-    return mesh;
-}
-
 function flatRing(radius, color, opacity) {
     const mesh = new THREE.Mesh(
         new THREE.RingGeometry(radius * 0.9, radius, 64),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false, toneMapped: false }));
     mesh.rotation.x = -Math.PI / 2;
     return mesh;
 }
@@ -376,7 +398,7 @@ function makeLabel(text, color) {
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, sizeAttenuation: false }));
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, sizeAttenuation: false, toneMapped: false }));
     const height = 0.04;
     sprite.scale.set((height * canvas.width) / canvas.height, height, 1);
     sprite.center.set(0.5, 0);
@@ -389,12 +411,16 @@ function disposeSprite(sprite) {
     sprite.material.dispose();
 }
 
+// Frees GPU memory for everything under `object`, except textures shared between objects.
 function disposeTree(object) {
     object.traverse(child => {
         child.geometry?.dispose();
-        if (child.material) {
-            child.material.map?.dispose();
-            child.material.dispose();
+        const materials = Array.isArray(child.material) ? child.material : child.material ? [child.material] : [];
+        for (const material of materials) {
+            if (material.map && !material.map.userData.shared) {
+                material.map.dispose();
+            }
+            material.dispose();
         }
     });
 }
